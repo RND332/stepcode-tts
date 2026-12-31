@@ -1,11 +1,12 @@
 import { authFromEnv, type SpeechAuth } from "./auth.ts";
 import { SpeechError, synthesizeStream } from "./client.ts";
 import { createPhraseTiming, wordSpans } from "./highlight.ts";
+import { failureMessage, failureType, MESSAGES } from "./messages.ts";
 import { playPcmStream } from "./player.ts";
-import type { SettingsStore } from "./settings.ts";
+import { SettingsStoreError, type SettingsStore } from "./settings.ts";
 import { createAssistantStream, type AssistantStream } from "./stream.ts";
 import { branchMatches, captureBranch, MAX_SPEECH_CODE_POINTS, prepareSpeechText } from "./text.ts";
-import { PCM_BYTES_PER_SECOND, type BranchMark, type Clock, type ControllerContext, type OutcomeCode, type Phrase, type PhraseDraft, type StatusView, type TranscriptView } from "./types.ts";
+import { PCM_BYTES_PER_SECOND, type Activity, type BranchMark, type Clock, type CommandFailureCode, type CommandResult, type ControllerContext, type Eligibility, type EnableResult, type LastOutcome, type Phrase, type PhraseDraft, type Settings, type SpeechFailureCode, type SpeechSource, type StatusView, type StopReason, type StopResult, type TestResult, type TranscriptView, type VoiceResult } from "./types.ts";
 
 export interface SettledEvent {
   readonly failure?: unknown;
@@ -13,7 +14,7 @@ export interface SettledEvent {
 }
 
 export interface ControllerPorts {
-  readonly settings: Pick<SettingsStore, "start" | "refresh" | "snapshot" | "setEnabled" | "setVoice">;
+  readonly settings: Pick<SettingsStore, "filePath" | "start" | "refresh" | "snapshot" | "snapshotHealth" | "setEnabled" | "setVoice">;
   readonly resolveAuth: (ctx: ControllerContext) => Promise<SpeechAuth | undefined>;
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly synthesizeStream?: typeof synthesizeStream;
@@ -33,17 +34,18 @@ export interface Controller {
   messageEnd(event: unknown, ctx: ControllerContext): void;
   settled(event: SettledEvent, ctx: ControllerContext): void;
   invalidate(): void;
-  stop(): void;
+  stop(reason?: StopReason): StopResult;
   shutdown(): Promise<void>;
-  test(phrase: string, ctx: ControllerContext): void;
-  setEnabled(enabled: boolean): Promise<void>;
-  setVoice(voice: string): Promise<void>;
+  test(phrase: string, ctx: ControllerContext): CommandResult<TestResult>;
+  setEnabled(enabled: boolean): Promise<CommandResult<EnableResult>>;
+  setVoice(voice: string): Promise<CommandResult<VoiceResult>>;
   status(ctx: ControllerContext): Promise<StatusView>;
 }
 
 interface ActiveSpeech {
   readonly phrase: Phrase;
   readonly abort: AbortController;
+  readonly source: SpeechSource;
 }
 
 interface StreamRecord {
@@ -62,6 +64,7 @@ interface StreamRecord {
 interface QueuedPhrase {
   readonly phrase: Phrase;
   readonly ctx: ControllerContext;
+  readonly source: SpeechSource;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -75,6 +78,34 @@ function assistantEventType(event: unknown): string | undefined {
 
 function messageRole(event: unknown): unknown {
   return isRecord(event) && isRecord(event.message) ? event.message.role : undefined;
+}
+
+function speechFailureCode(error: SpeechError): SpeechFailureCode | undefined {
+  switch (error.code) {
+    case "auth_missing": return "auth_missing";
+    case "auth_error": return "auth_rejected";
+    case "rate_limited": return "rate_limited";
+    case "timeout": return "timeout";
+    case "network_error": return "network_error";
+    case "http_error": return "request_rejected";
+    case "upstream_error": return "upstream_failure";
+    case "response_too_large": return "response_too_large";
+    case "empty_response":
+    case "invalid_audio":
+    case "invalid_stream":
+    case "incomplete_stream":
+    case "invalid_audio_chunk": return "invalid_audio";
+    case "aborted": return undefined;
+  }
+}
+
+function settingsErrorCode(error: unknown): CommandFailureCode {
+  if (error instanceof SettingsStoreError) return error.code;
+  return "save_failed";
+}
+
+function commandFailure<T>(code: CommandFailureCode): CommandResult<T> {
+  return { ok: false, code };
 }
 
 export function createController(ports: ControllerPorts): Controller {
@@ -91,22 +122,37 @@ export function createController(ports: ControllerPorts): Controller {
   let nextPhraseId = 0;
   let nextSequence = 0;
   let stopped = false;
-  let outcome: OutcomeCode = "idle";
-  let authState: StatusView["auth"] = "missing";
+  let outcome: LastOutcome = { kind: "none" };
+  let authState: StatusView["auth"] = "unknown";
+  let statusContext: ControllerContext | undefined;
   const synth = ports.synthesizeStream ?? synthesizeStream;
   const play = ports.playPcmStream ?? playPcmStream;
   const clock = ports.clock ?? { now: () => performance.now() };
 
+  const eligibility = (ctx: ControllerContext | undefined): Eligibility => {
+    const health = ports.settings.snapshotHealth();
+    if (health.kind === "malformed" || health.kind === "unreadable") return { kind: "blocked", reason: "settings_invalid" };
+    if (stopped) return { kind: "blocked", reason: "stopped" };
+    if (!ctx || ctx.mode !== "tui") return { kind: "blocked", reason: "not_tui" };
+    if (!ports.settings.snapshot().enabled) return { kind: "blocked", reason: "disabled" };
+    return { kind: "eligible" };
+  };
+  const activity = (): Activity => active
+    ? { kind: "speaking", source: active.source, queued: queue.length }
+    : { kind: "idle", queued: queue.length };
   const view = (): StatusView => {
     const settings = ports.settings.snapshot();
-    const footer = active ? "tts active" : settings.enabled ? "tts on" : "tts off";
-    let message = settings.enabled ? "Auto-speech is on." : "Auto-speech is off.";
-    if (active) message = "Speech is active.";
-    else if (outcome === "auth_missing") message = "Speech authentication is missing.";
-    else if (outcome === "player_missing") message = "Speech player is missing.";
-    else if (outcome === "request_failed" || outcome === "player_failed") message = "Speech failed.";
-    else if (outcome === "cancelled") message = "Speech was stopped.";
-    return { message, footer, auth: authState };
+    return {
+      enabled: settings.enabled,
+      eligibility: eligibility(statusContext),
+      activity: activity(),
+      lastOutcome: outcome,
+      auth: authState,
+      settingsHealth: ports.settings.snapshotHealth(),
+      voice: settings.voice,
+      playerCommand: settings.player.command,
+      settingsPath: ports.settings.filePath,
+    };
   };
   const emit = () => { try { ports.onView?.(view()); } catch {} };
   const notify = (message: string, type: "info" | "warning" | "error" = "info") => { try { ports.onNotify?.(message, type); } catch {} };
@@ -136,11 +182,15 @@ export function createController(ports: ControllerPorts): Controller {
       try { ports.onClearTranscript?.(); } catch {}
     }
   };
-  const eligible = (ctx: ControllerContext, ignoreEnabled = false) => !stopped && ctx.mode === "tui" && (ignoreEnabled || ports.settings.snapshot().enabled);
+  const eligible = (ctx: ControllerContext, ignoreEnabled = false) => {
+    const health = ports.settings.snapshotHealth();
+    return !stopped && ctx.mode === "tui" && (ignoreEnabled || (health.kind !== "malformed" && health.kind !== "unreadable" && ports.settings.snapshot().enabled));
+  };
   const isCurrent = (item: QueuedPhrase, job: ActiveSpeech) => {
     const { phrase, ctx } = item;
-    return !stopped && active?.phrase.id === job.phrase.id && phrase.generation === generation && !job.abort.signal.aborted
-      && ctx.mode === "tui" && (phrase.ignoreEnabled || ports.settings.snapshot().enabled) && branchMatches(phrase.branchMark, ctx);
+    const health = ports.settings.snapshotHealth();
+    return !stopped && active?.phrase.id === job.phrase.id && phrase.generation === generation && !job.abort.signal.aborted && !ctx.signal?.aborted
+      && ctx.mode === "tui" && (phrase.ignoreEnabled || (health.kind !== "malformed" && health.kind !== "unreadable" && ports.settings.snapshot().enabled)) && branchMatches(phrase.branchMark, ctx);
   };
   const enqueueDrafts = (stream: StreamRecord, drafts: readonly PhraseDraft[]) => {
     const settings = ports.settings.snapshot();
@@ -159,7 +209,7 @@ export function createController(ports: ControllerPorts): Controller {
         player: settings.player,
         ignoreEnabled: stream.ignoreEnabled,
       };
-      queue.push({ phrase, ctx: stream.ctx });
+      queue.push({ phrase, ctx: stream.ctx, source: stream.ignoreEnabled ? "preview" : "auto" });
     }
     if (drafts.length > 0) emitTranscript(stream);
     pump();
@@ -190,6 +240,15 @@ export function createController(ports: ControllerPorts): Controller {
     currentStreamId = stream.id;
     return stream;
   };
+  const failSpeech = (code: SpeechFailureCode, stream: StreamRecord): void => {
+    outcome = { kind: "failed", code };
+    if (code === "auth_rejected") authState = "rejected";
+    if (code === "auth_missing") authState = "missing";
+    stream.state = "error";
+    emitTranscript(stream);
+    notify(failureMessage(code, ports.settings.filePath), failureType(code));
+    emit();
+  };
   const speak = async (item: QueuedPhrase, job: ActiveSpeech): Promise<void> => {
     const { phrase, ctx } = item;
     const stream = streams.get(phrase.streamId);
@@ -202,10 +261,7 @@ export function createController(ports: ControllerPorts): Controller {
       authState = auth || authFromEnv(ports.env) ? "present" : "missing";
       if (!isCurrent(item, job)) return;
       if (!auth && !authFromEnv(ports.env)) {
-        outcome = "auth_missing";
-        stream.state = "error";
-        emitTranscript(stream);
-        notify("Speech authentication is missing.", "error");
+        failSpeech("auth_missing", stream);
         return;
       }
       const signal = AbortSignal.any([job.abort.signal, ctx.signal ?? job.abort.signal]);
@@ -239,28 +295,17 @@ export function createController(ports: ControllerPorts): Controller {
       if (!isCurrent(item, job)) return;
       if (result.kind === "cancelled") return;
       if (result.kind === "error") {
-        stream.state = "error";
-        emitTranscript(stream);
-        if (result.code === "player_missing") {
-          outcome = "player_missing";
-          notify("Speech player is missing. Install FFmpeg/ffplay for the default player, or configure player.command.", "error");
-        } else {
-          outcome = "player_failed";
-          notify("Speech failed.", "error");
-        }
+        failSpeech(result.code === "player_missing" ? "player_missing" : "player_failed", stream);
         return;
       }
       stream.spokenEnd = phrase.transcriptEnd;
       stream.state = "waiting";
-      outcome = "played";
+      outcome = { kind: "played", source: item.source };
       emitTranscript(stream);
     } catch (error) {
       if (!isCurrent(item, job)) return;
-      stream.state = "error";
-      emitTranscript(stream);
-      if (error instanceof SpeechError) outcome = error.code === "auth_missing" ? "auth_missing" : error.code === "aborted" ? "cancelled" : "request_failed";
-      else outcome = "request_failed";
-      if (outcome !== "cancelled") notify(outcome === "auth_missing" ? "Speech authentication is missing." : "Speech failed.", "error");
+      const code = error instanceof SpeechError ? speechFailureCode(error) : "request_rejected";
+      if (code) failSpeech(code, stream);
     }
   };
   const pump = (): void => {
@@ -269,11 +314,11 @@ export function createController(ports: ControllerPorts): Controller {
       while (!stopped && queue.length > 0) {
         const item = queue.shift();
         if (!item) break;
+        const health = ports.settings.snapshotHealth();
         if (item.phrase.generation !== generation || !branchMatches(item.phrase.branchMark, item.ctx)
-          || !(item.phrase.ignoreEnabled || ports.settings.snapshot().enabled)) continue;
-        const job: ActiveSpeech = { phrase: item.phrase, abort: new AbortController() };
+          || !(item.phrase.ignoreEnabled || (health.kind !== "malformed" && health.kind !== "unreadable" && ports.settings.snapshot().enabled))) continue;
+        const job: ActiveSpeech = { phrase: item.phrase, abort: new AbortController(), source: item.source };
         active = job;
-        outcome = "idle";
         emit();
         await speak(item, job);
         if (active?.phrase.id === item.phrase.id) active = undefined;
@@ -283,12 +328,27 @@ export function createController(ports: ControllerPorts): Controller {
     })().finally(() => {
       pumping = undefined;
       if (!stopped && queue.length > 0) pump();
-      else if (testStreamId !== undefined && outcome === "played") {
+      else if (testStreamId !== undefined && outcome.kind === "played" && outcome.source === "preview") {
         testStreamId = undefined;
-        notify("Speech finished.");
+        notify(MESSAGES.previewFinished);
       }
       emit();
     });
+  };
+  const stopSpeech = (reason: StopReason = "user"): StopResult => {
+    const stopped = active ? 1 : 0;
+    const cleared = queue.length;
+    if (stopped === 0 && cleared === 0) return { stopped: 0, cleared: 0 };
+    const preserved = lastView;
+    const wasActive = active !== undefined;
+    reset(false);
+    outcome = { kind: "cancelled", reason };
+    if (wasActive && preserved) {
+      lastView = { ...preserved, state: "stopped" };
+      try { ports.onTranscript?.(lastView); } catch {}
+    }
+    emit();
+    return { stopped, cleared };
   };
 
   return {
@@ -296,10 +356,14 @@ export function createController(ports: ControllerPorts): Controller {
       await ports.settings.start();
       reset(true);
       stopped = false;
+      statusContext = ctx;
+      outcome = { kind: "none" };
+      authState = "unknown";
       emit();
     },
-    startRun() { emit(); },
+    startRun(ctx) { statusContext = ctx; emit(); },
     messageStart(event, ctx) {
+      statusContext = ctx;
       if (messageRole(event) !== "assistant" || !eligible(ctx)) return;
       const previous = currentStreamId === undefined ? undefined : streams.get(currentStreamId);
       if (previous) flushStream(previous);
@@ -307,6 +371,7 @@ export function createController(ports: ControllerPorts): Controller {
       if (!active && queue.length === 0) displayStream(stream);
     },
     messageUpdate(event, ctx) {
+      statusContext = ctx;
       if (!eligible(ctx)) return;
       const type = assistantEventType(event);
       if (type !== "text_delta" && type !== "text_end" && type !== "toolcall_start") return;
@@ -321,7 +386,7 @@ export function createController(ports: ControllerPorts): Controller {
         stream.timer = undefined;
         stream.state = "error";
         emitTranscript(stream);
-        notify("Speech reply is too long.", "warning");
+        notify(MESSAGES.replyTooLong, "warning");
         return;
       }
       enqueueDrafts(stream, drafts);
@@ -329,6 +394,7 @@ export function createController(ports: ControllerPorts): Controller {
       else flushStream(stream);
     },
     messageEnd(event, ctx) {
+      statusContext = ctx;
       if (messageRole(event) !== "assistant" || !eligible(ctx)) return;
       let stream = currentStreamId === undefined ? undefined : streams.get(currentStreamId);
       if (!stream) stream = createStream(ctx, false);
@@ -338,34 +404,31 @@ export function createController(ports: ControllerPorts): Controller {
       stream.finalized = true;
       currentStreamId = undefined;
       enqueueDrafts(stream, result.phrases);
-      if (result.reconciliation === "mismatch") notify("Speech text changed while streaming.", "warning");
+      if (result.reconciliation === "mismatch") notify(MESSAGES.transcriptChanged, "warning");
     },
     settled() {},
-    invalidate() { reset(true); emit(); },
-    stop() {
-      const preserved = lastView;
-      reset(false);
-      outcome = "cancelled";
-      if (preserved) {
-        lastView = { ...preserved, state: "stopped" };
-        try { ports.onTranscript?.(lastView); } catch {}
-      }
+    invalidate() {
+      const hadSpeech = active !== undefined || queue.length > 0;
+      reset(true);
+      if (hadSpeech) outcome = { kind: "cancelled", reason: "session_end" };
       emit();
     },
+    stop: stopSpeech,
     async shutdown() {
+      stopSpeech("session_end");
       stopped = true;
       reset(true);
       await pumping;
       emit();
     },
     test(phrase, ctx) {
-      if (stopped || ctx.mode !== "tui") return;
+      statusContext = ctx;
+      if (stopped) return commandFailure("stopped");
+      if (ctx.mode !== "tui") return commandFailure("not_tui");
+      if (active || queue.length > 0) return commandFailure("busy");
       const text = prepareSpeechText(phrase);
-      if (!text || Array.from(text).length > 8000) {
-        notify("Speech test phrase is invalid.", "warning");
-        return;
-      }
-      reset(true);
+      if (!text || Array.from(text).length > MAX_SPEECH_CODE_POINTS) return commandFailure("invalid_phrase");
+      reset(false);
       const stream = createStream(ctx, true);
       testStreamId = stream.id;
       const result = stream.reducer.finish({ role: "assistant", content: [{ type: "text", text }] });
@@ -373,21 +436,45 @@ export function createController(ports: ControllerPorts): Controller {
       currentStreamId = undefined;
       enqueueDrafts(stream, result.phrases);
       displayStream(stream);
+      return { ok: true, value: { started: true } };
     },
     async setEnabled(enabled) {
-      if (!enabled) stop();
-      await ports.settings.setEnabled(enabled);
+      await ports.settings.refresh();
+      const previous = ports.settings.snapshot().enabled;
+      let saved: Settings;
+      try {
+        saved = await ports.settings.setEnabled(enabled);
+      } catch (error) {
+        return commandFailure(settingsErrorCode(error));
+      }
+      const stopped = enabled ? { stopped: 0, cleared: 0 } : stopSpeech("disabled");
+      const value: EnableResult = { enabled: saved.enabled, changed: saved.enabled !== previous, ...stopped };
       emit();
+      return { ok: true, value };
     },
     async setVoice(voice) {
-      if (!voice.trim()) return;
-      await ports.settings.setVoice(voice);
+      await ports.settings.refresh();
+      const previous = ports.settings.snapshot().voice;
+      let saved: Settings;
+      try {
+        saved = await ports.settings.setVoice(voice);
+      } catch (error) {
+        return commandFailure(settingsErrorCode(error));
+      }
+      const value: VoiceResult = { voice: saved.voice, changed: saved.voice !== previous };
       emit();
+      return { ok: true, value };
     },
     async status(ctx) {
       await ports.settings.refresh();
-      const auth = await ports.resolveAuth(ctx);
-      authState = auth || authFromEnv(ports.env) ? "present" : "missing";
+      statusContext = ctx;
+      try {
+        const auth = await ports.resolveAuth(ctx);
+        const present = Boolean(auth || authFromEnv(ports.env));
+        authState = present && authState === "rejected" ? "rejected" : present ? "present" : "missing";
+      } catch {
+        authState = "missing";
+      }
       const result = view();
       emit();
       return result;

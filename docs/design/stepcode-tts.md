@@ -14,7 +14,7 @@ Step Code 0.84.4 exposes assistant message deltas and lifecycle events but has n
 
 ## Usage
 
-Auto-speech is opt-in and TUI-only. `/tts on` enables it and starts eligibility at the current branch tip. Existing history is not replayed. `/tts off` disables auto-speech, cancels active speech, and clears the queue. `/tts stop` cancels active speech and clears the queue without disabling auto-speech. `/tts test` speaks a phrase while disabled, `/tts voice` selects a voice, `/tts status` shows state, and `/tts help` lists commands.
+Auto-speech is opt-in and TUI-only. `/tts on` enables it and starts eligibility at the current branch tip. Existing history is not replayed. `/tts off` disables auto-speech, cancels active speech, and clears the queue. `/tts stop` cancels active speech and clears the queue without disabling auto-speech. `/tts test` speaks a phrase while disabled. If speech is active, the command asks for confirmation before stopping it. `/tts voice` selects a voice without previewing it. `/tts settings` opens a looping menu for the common controls and recovery details. `/tts status` shows structured state, and `/tts help` lists commands.
 
 When enabled, assistant text deltas are assembled into phrases and queued in arrival order. A mixed assistant message contributes only its text blocks, in their original order. The extension speaks complete phrases, not individual tokens. Spoken words turn green progressively in the assistant message as playback advances.
 
@@ -22,7 +22,7 @@ Before the agent loop starts, the extension appends a system instruction when au
 
 ## Shape
 
-One controller owns the active request, FIFO speech queue, branch mark, generation, progress, and last outcome. A pure stream reducer selects text deltas from the active assistant message, ignores thinking and tool-call events, reconciles the authoritative final message, and splits normalized speech into deterministic phrases of at most 1,000 Unicode code points. Boundary modules own settings JSON, the StepFun HTTP SSE request, raw PCM playback, and the TUI Markdown highlighter.
+One controller owns the active request, FIFO speech queue, branch mark, generation, progress, and last outcome. A pure stream reducer selects text deltas from the active assistant message, ignores thinking and tool-call events, reconciles the authoritative final message, and splits normalized speech into deterministic phrases of at most 1,000 Unicode code points. Boundary modules own settings JSON, the StepFun HTTP SSE request, raw PCM playback, and the TUI Markdown highlighter. A pure message module formats status, footer, help, and recovery copy. An injectable command module owns `/tts` parsing and the settings menu, while `index.ts` remains a thin Step Code adapter.
 
 The highlighter keeps a bounded history of transcript views so completed messages remain highlighted after newer output starts. Chinese word spans are coalesced before Markdown code fences are emitted, preventing adjacent backtick delimiters from merging.
 
@@ -44,13 +44,17 @@ The client resolves Step provider auth from the live Step Code model registry, f
 - `<skiptts>` spans are never spoken or highlighted. Their tags are removed from displayed Markdown while their content remains visible.
 - Sending user input stops active speech but preserves completed highlights. Session, branch, and compaction changes still clear them.
 - Fenced code and Markdown noise are removed. Parenthetical words remain, but literal parentheses are removed so StepFun does not treat them as instructions.
-- Replies over 8,000 Unicode code points are skipped rather than truncated.
+- Replies over 8,000 Unicode code points speak the eligible prefix and skip the tail.
 - One speech job is active. Queued messages wait for the active job to finish.
 - Branch changes and session invalidation cancel active speech and clear the queue.
 - `/tts off` and `/tts stop` cancel active speech and clear the queue.
 - A failed message is reported and does not silently discard later queued messages.
 - Every await boundary checks request generation and branch identity.
 - Settings writes are serialized, atomic, and mode `0600`.
+- Missing settings use defaults and may be created by an explicit change. Malformed or unreadable settings fail closed and are never overwritten.
+- Status keeps enabled state, eligibility, activity, queue depth, last outcome, authentication, settings health, voice, player command, and settings path as separate facts.
+- Voice selection saves only. Preview is explicit and never cancels active speech without confirmation.
+- Stopping idle speech does not fabricate a cancellation outcome.
 
 ## Tradeoffs
 
@@ -59,6 +63,8 @@ The client resolves Step provider auth from the live Step Code model registry, f
 - Raw PCM stdin playback avoids temporary audio files and exposes exact audio duration, but requires a pipe-capable player configured for signed 16-bit little-endian, 24 kHz, mono input.
 - Green-word timing uses grapheme weights and punctuation pauses within a phrase because StepFun does not return word timestamps. Requests containing Han characters select StepFun's documented `zh` language option.
 - The seven official voices are a static catalog. Cloned voice IDs can still be entered directly.
+- Settings parsing is strict for known fields. This can reject a hand-edited file that the old parser partially accepted, but it prevents silent data loss.
+- The settings menu uses the host's built-in dialogs instead of a custom TUI component, keeping the package dependency-free and the interaction testable.
 
 ## Alternatives considered
 
@@ -85,5 +91,6 @@ Implementation verification must cover all of the following:
 - Chinese sentences split incrementally, and streaming timing never completes a phrase before synthesis finishes.
 - `<skiptts>` instruction injection, streaming filters, final normalization, display tag removal, and highlight exclusion are covered.
 - Text selection, chunking, settings, HTTP mapping, player lifecycle, cancellation, staleness, missing-player guidance, and privacy remain covered.
+- Structured status, malformed-settings preservation, command result wording, menu looping, current-voice markers, custom voice input, confirmed preview interruption, and idle stop behavior are covered at the command boundary.
 - A real `step install` smoke test installs the package into an isolated home and agent directory, then the real Step loader registers `/tts` without network access.
-- A live TUI smoke test resolves Step provider OAuth through a real Step Code context, synthesizes multiple output messages with `stepaudio-3-tts`, and completes default `ffplay` playback in order.
+- A live TUI smoke test resolves Step provider OAuth through a real Step Code context, exercises `/tts settings`, synthesizes multiple output messages with `stepaudio-3-tts`, and completes default `ffplay` playback in order.

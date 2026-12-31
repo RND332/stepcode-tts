@@ -80,20 +80,84 @@ export type PlayerResult =
   | { readonly kind: "cancelled" }
   | { readonly kind: "error"; readonly code: "player_missing" | "player_exit" | "player_error" };
 
-export type OutcomeCode =
-  | "idle" | "disabled" | "not_tui" | "not_clean" | "no_assistant" | "already_spoken"
-  | "empty_text" | "too_long" | "stale" | "cancelled" | "auth_missing" | "request_failed" | "player_missing" | "player_failed" | "played";
+export type SettingsHealth =
+  | { readonly kind: "ok" }
+  | { readonly kind: "missing" }
+  | { readonly kind: "malformed"; readonly detail: string }
+  | { readonly kind: "unreadable" };
 
-export type SpeechResult =
-  | { readonly kind: "skip"; readonly code: OutcomeCode }
-  | {
-  readonly kind: "played";
-  };
+export type AuthState = "unknown" | "present" | "missing" | "rejected";
+export type EligibilityReason = "disabled" | "not_tui" | "stopped" | "settings_invalid";
+export type Eligibility =
+  | { readonly kind: "eligible" }
+  | { readonly kind: "blocked"; readonly reason: EligibilityReason };
+export type SpeechSource = "auto" | "preview";
+export type Activity =
+  | { readonly kind: "idle"; readonly queued: number }
+  | { readonly kind: "speaking"; readonly source: SpeechSource; readonly queued: number };
+export type SpeechFailureCode =
+  | "auth_missing"
+  | "auth_rejected"
+  | "rate_limited"
+  | "timeout"
+  | "network_error"
+  | "request_rejected"
+  | "upstream_failure"
+  | "invalid_audio"
+  | "response_too_large"
+  | "player_missing"
+  | "player_failed";
+export type StopReason = "user" | "input" | "disabled" | "preview" | "session_end";
+export type LastOutcome =
+  | { readonly kind: "none" }
+  | { readonly kind: "played"; readonly source: SpeechSource }
+  | { readonly kind: "cancelled"; readonly reason: StopReason }
+  | { readonly kind: "failed"; readonly code: SpeechFailureCode };
 
 export interface StatusView {
-  readonly message: string;
-  readonly footer: string;
-  readonly auth: "present" | "missing";
+  readonly enabled: boolean;
+  readonly eligibility: Eligibility;
+  readonly activity: Activity;
+  readonly lastOutcome: LastOutcome;
+  readonly auth: AuthState;
+  readonly settingsHealth: SettingsHealth;
+  readonly voice: string;
+  readonly playerCommand: string;
+  readonly settingsPath: string;
+}
+
+export type CommandFailureCode =
+  | SpeechFailureCode
+  | "busy"
+  | "not_tui"
+  | "stopped"
+  | "invalid_phrase"
+  | "invalid_voice"
+  | "settings_malformed"
+  | "settings_unreadable"
+  | "save_failed";
+
+export type CommandResult<T> =
+  | { readonly ok: true; readonly value: T }
+  | { readonly ok: false; readonly code: CommandFailureCode };
+
+export interface EnableResult {
+  readonly enabled: boolean;
+  readonly changed: boolean;
+  readonly stopped: number;
+  readonly cleared: number;
+}
+
+export interface VoiceResult {
+  readonly voice: string;
+  readonly changed: boolean;
+}
+
+export type TestResult = { readonly started: true };
+
+export interface StopResult {
+  readonly stopped: number;
+  readonly cleared: number;
 }
 
 export interface BranchEntry {
@@ -104,6 +168,7 @@ export interface BranchEntry {
 
 export interface ControllerContext {
   readonly mode: string;
+  readonly hasUI?: boolean;
   readonly isIdle: () => boolean;
   readonly sessionManager: {
     getBranch(): readonly BranchEntry[];

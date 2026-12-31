@@ -35,7 +35,7 @@ export function assistant(text = "Hello from the assistant.", extra: Record<stri
 export function fakeHost(initial: readonly BranchEntry[] = []) {
   const state = { mode: "tui", idle: true, branch: [...initial] };
   const manager = { getBranch: () => state.branch };
-  const ctx: ControllerContext = { mode: state.mode, isIdle: () => state.idle, sessionManager: manager };
+  const ctx: ControllerContext = { mode: state.mode, hasUI: true, isIdle: () => state.idle, sessionManager: manager };
   return {
     ctx,
     state,

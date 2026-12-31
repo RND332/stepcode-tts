@@ -5,6 +5,7 @@ Step Code TTS reads every user-visible assistant output message aloud with StepF
 ## Commands
 
 ```text
+/tts settings
 /tts status
 /tts on
 /tts off
@@ -13,6 +14,12 @@ Step Code TTS reads every user-visible assistant output message aloud with StepF
 /tts voice [id]
 /tts help
 ```
+
+`/tts settings` opens a menu for auto-speech, voice selection, explicit voice preview, playback status, and recovery details. `/tts status` reports enabled state, eligibility, activity, queue depth, last outcome, authentication, settings health, voice, player command, and the settings file path.
+
+Voice selection only saves the choice. Use `/tts test` or the menu's preview action to hear it. If speech is already active, a preview asks before stopping current speech. `/tts stop` reports whether anything was stopped and how many queued phrases were cleared.
+
+Missing settings use defaults. Malformed or unreadable settings fail closed with guidance and are not overwritten. Fix or remove the file reported by `/tts status`, then run `/tts status` again.
 
 The extension uses assistant text deltas from the active session branch to build phrases from every new output message, including intermediate and final text. It ignores tool calls, tool results, thinking, reasoning, user messages, system messages, and host metadata. Phrases are queued and spoken in order. Spoken words turn green progressively in the assistant message as they are read. The extension sends SSE speech requests to StepFun and plays raw PCM audio through a configurable local player. It uses Step Code's resolved Step provider auth when available and falls back to `STEPFUN_API_KEY`. Credentials are never written to settings or logs.
 

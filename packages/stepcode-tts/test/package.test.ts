@@ -19,8 +19,14 @@ test("package manifest and source use the private pi-package contract", () => {
   assert.equal(manifest.engines.node, ">=22.19.0");
   assert.deepEqual(manifest.dependencies ?? {}, {});
   assert.equal(existsSync(join(packageRoot, "src/index.ts")), true);
+  assert.equal(existsSync(join(packageRoot, "src/commands.ts")), true);
+  assert.equal(existsSync(join(packageRoot, "src/messages.ts")), true);
   const source = readFileSync(join(packageRoot, "src/index.ts"), "utf8");
   assert.equal(source.includes("export default function stepCodeTts"), true);
+  assert.equal(source.includes("executeTtsCommand"), true);
+  assert.equal(source.includes("footer(view)"), true);
+  assert.equal(source.includes("VOICES"), false);
+  assert.equal(source.includes("status.message"), false);
   assert.equal((source.match(/registerCommand\(/g) ?? []).length, 1);
   assert.equal(source.includes('registerCommand("tts"'), true);
   for (const event of ["message_start", "message_update", "message_end", "input", "session_before_switch", "session_before_fork", "session_before_tree", "session_tree", "session_before_compact", "session_compact", "session_compact_failed", "session_shutdown"]) {
@@ -28,7 +34,10 @@ test("package manifest and source use the private pi-package contract", () => {
   }
   assert.equal(source.includes('pi.on("before_agent_start"'), true);
   assert.equal(source.includes("appendSkipTtsInstruction"), true);
-  assert.match(source, /pi\.on\("input", wrap\(\(\) => \{ controller\.stop\(\); \}\)\);/);
+  assert.match(source, /pi\.on\("input", wrap\(\(\) => \{ controller\.stop\("input"\); \}\)\);/);
+  for (const api of ["ctx.ui.select", "ctx.ui.confirm", "ctx.ui.input", "ctx.ui.notify", "ui.setStatus"]) {
+    assert.equal(source.includes(api), true, api);
+  }
   for (const forbidden of ["console.", "process.stdout", "process.stderr", "registerTool", "registerFlag", "sessionManager.append", "sendMessage", "sendUserMessage"]) {
     assert.equal(source.includes(forbidden), false, forbidden);
   }
