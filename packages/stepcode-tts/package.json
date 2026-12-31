@@ -1,0 +1,14 @@
+{
+  "name": "@rnd332/stepcode-tts",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "keywords": ["pi-package"],
+  "pi": { "extensions": ["./src/index.ts"] },
+  "peerDependencies": { "@step-harness/coding-agent": "0.84.4" },
+  "scripts": {
+    "test": "node --test test/*.test.ts",
+    "smoke": "node --test test/package.test.ts"
+  },
+  "engines": { "node": ">=22.19.0" }
+}

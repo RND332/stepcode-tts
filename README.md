@@ -1,0 +1,56 @@
+# Step Code TTS
+
+Step Code TTS reads every user-visible assistant output message aloud with StepFun `stepaudio-3-tts`, starting phrase by phrase while the model streams. Auto-speech is off by default and runs only in the local TUI.
+
+## Commands
+
+```text
+/tts status
+/tts on
+/tts off
+/tts stop
+/tts test [phrase]
+/tts voice [id]
+/tts help
+```
+
+The extension uses assistant text deltas from the active session branch to build phrases from every new output message, including intermediate and final text. It ignores tool calls, tool results, thinking, reasoning, user messages, system messages, and host metadata. Phrases are queued and spoken in order. A widget above the editor turns words green as they are read. The extension sends SSE speech requests to StepFun and plays raw PCM audio through a configurable local player. It uses Step Code's resolved Step provider auth when available and falls back to `STEPFUN_API_KEY`. Credentials are never written to settings or logs.
+
+## Model
+
+The extension uses StepFun `stepaudio-3-tts`. Step Plan requests go to `https://api.stepfun.ai/step_plan/v1/audio/speech`; pay-as-you-go requests go to `https://api.stepfun.ai/v1/audio/speech`. Official references:
+
+- https://platform.stepfun.ai/docs/en/guides/models/stepaudio-3-tts
+- https://platform.stepfun.ai/docs/en/api-reference/audio/create-audio
+- https://platform.stepfun.ai/docs/en/guides/developer/tts
+
+## Install and try
+
+Install FFmpeg so `ffplay` is on `PATH`. The default player pipes raw PCM data to `ffplay`, and speech also requires a working local audio output such as PipeWire, PulseAudio, or ALSA. To use another player, set `player.command` and `player.args` in `stepcode-tts.json`.
+
+```bash
+# Optional when Step Code already has Step provider auth.
+export STEPFUN_API_KEY="your-key"
+step install ./packages/stepcode-tts
+```
+
+Run the install command from the repository root. From inside `packages/stepcode-tts`, use `step install .` instead.
+
+Start a new Step Code conversation, then run:
+
+```text
+/tts test Step Code speech is ready.
+/tts on
+```
+
+Expected result: the test phrase is spoken by the local player. With auto-speech enabled, every new assistant output message is spoken phrase by phrase as it streams. `/tts stop` cancels current speech and clears queued output.
+
+## Development
+
+This project uses the same pstack and `poteto-mode` setup as `stepcode-reply-predictor`.
+
+```bash
+python3 scripts/check-pstack.py
+cd packages/stepcode-tts
+npm test
+```
