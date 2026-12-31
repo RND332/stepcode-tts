@@ -80,6 +80,7 @@ export function selectFinalAssistant(mark: BranchMark, ctx: { sessionManager: { 
 
 export function prepareSpeechText(input: string): string {
   let text = input.replace(/\r\n?/g, "\n");
+  text = text.replace(/<skiptts>[\s\S]*?(?:<\/skiptts>|$)|<\/?skiptts>/g, "");
   text = stripFencedCode(text);
   text = text.replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1");
   text = text.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1");

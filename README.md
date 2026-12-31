@@ -14,7 +14,9 @@ Step Code TTS reads every user-visible assistant output message aloud with StepF
 /tts help
 ```
 
-The extension uses assistant text deltas from the active session branch to build phrases from every new output message, including intermediate and final text. It ignores tool calls, tool results, thinking, reasoning, user messages, system messages, and host metadata. Phrases are queued and spoken in order. A widget above the editor turns words green as they are read. The extension sends SSE speech requests to StepFun and plays raw PCM audio through a configurable local player. It uses Step Code's resolved Step provider auth when available and falls back to `STEPFUN_API_KEY`. Credentials are never written to settings or logs.
+The extension uses assistant text deltas from the active session branch to build phrases from every new output message, including intermediate and final text. It ignores tool calls, tool results, thinking, reasoning, user messages, system messages, and host metadata. Phrases are queued and spoken in order. Spoken words turn green progressively in the assistant message as they are read. The extension sends SSE speech requests to StepFun and plays raw PCM audio through a configurable local player. It uses Step Code's resolved Step provider auth when available and falls back to `STEPFUN_API_KEY`. Credentials are never written to settings or logs.
+
+Before each agent run with auto-speech enabled, the extension adds a system instruction asking the model to wrap literal content that should not be spoken in `<skiptts>...</skiptts>`. File paths, URLs, shell commands, and code identifiers are examples. The tags are hidden in the TUI, their content stays visible, and tagged spans are excluded from speech and highlighting. Completed spoken messages stay green after the next message is sent.
 
 ## Model
 
@@ -23,6 +25,8 @@ The extension uses StepFun `stepaudio-3-tts`. Step Plan requests go to `https://
 - https://platform.stepfun.ai/docs/en/guides/models/stepaudio-3-tts
 - https://platform.stepfun.ai/docs/en/api-reference/audio/create-audio
 - https://platform.stepfun.ai/docs/en/guides/developer/tts
+
+Requests containing Han characters set the documented `language` option to `zh`. English requests keep the API default.
 
 ## Install and try
 

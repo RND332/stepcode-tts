@@ -3,6 +3,16 @@ import type { WordSpan } from "./types.ts";
 const WORD_SEGMENTER = new Intl.Segmenter(undefined, { granularity: "word" });
 const GRAPHEME_SEGMENTER = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
+interface TimingSegment {
+  readonly end: number;
+  readonly cumulative: number;
+}
+
+export interface PhraseTiming {
+  readonly estimatedDurationMs: number;
+  offsetAt(playedMs: number, durationMs: number, allowEnd?: boolean): number;
+}
+
 export function wordSpans(text: string): readonly WordSpan[] {
   const spans: WordSpan[] = [];
   for (const segment of WORD_SEGMENTER.segment(text)) {
@@ -22,15 +32,44 @@ export function advanceSpokenEnd(text: string, currentEnd: number, targetEnd: nu
   return last ? Math.max(currentEnd, last.end) : Math.max(currentEnd, target);
 }
 
-export function estimatePhraseDurationMs(text: string): number {
-  let graphemes = 0;
-  let pauseMs = 0;
+function pauseMs(grapheme: string): number {
+  if (/^[.!?。！？]$/u.test(grapheme)) return 180;
+  if (/^[,;:，；：]$/u.test(grapheme)) return 80;
+  return 0;
+}
+
+function graphemeMs(grapheme: string): number {
+  if (/\p{Script=Han}/u.test(grapheme)) return 200;
+  if (/^[A-Za-z0-9]$/u.test(grapheme)) return 60;
+  return 55;
+}
+
+export function createPhraseTiming(text: string): PhraseTiming {
+  const segments: TimingSegment[] = [];
+  let total = 0;
   for (const segment of GRAPHEME_SEGMENTER.segment(text)) {
-    graphemes++;
-    if (/^[.!?。！？]$/u.test(segment.segment)) pauseMs += 180;
-    else if (/^[,;:，；：]$/u.test(segment.segment)) pauseMs += 80;
+    total += graphemeMs(segment.segment) + pauseMs(segment.segment);
+    segments.push({ end: segment.index + segment.segment.length, cumulative: total });
   }
-  return Math.max(250, Math.round(graphemes * 55 + pauseMs));
+  const finalOffset = segments.at(-1)?.end ?? 0;
+  const previousFinalOffset = segments.at(-2)?.end ?? 0;
+  return {
+    estimatedDurationMs: Math.max(250, Math.round(total)),
+    offsetAt(playedMs, durationMs, allowEnd = true) {
+      if (!Number.isFinite(playedMs) || playedMs <= 0 || !Number.isFinite(durationMs) || durationMs <= 0) return 0;
+      if (playedMs >= durationMs || total === 0) return allowEnd ? finalOffset : previousFinalOffset;
+      const target = total * (playedMs / durationMs);
+      for (const segment of segments) {
+        if (segment.cumulative + 1e-9 < target) continue;
+        return !allowEnd && segment.end === finalOffset ? previousFinalOffset : segment.end;
+      }
+      return allowEnd ? finalOffset : previousFinalOffset;
+    },
+  };
+}
+
+export function estimatePhraseDurationMs(text: string): number {
+  return createPhraseTiming(text).estimatedDurationMs;
 }
 
 export function progressOffset(start: number, end: number, playedMs: number, durationMs: number): number {

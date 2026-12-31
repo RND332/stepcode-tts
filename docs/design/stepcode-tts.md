@@ -9,17 +9,22 @@ Step Code 0.84.4 exposes assistant message deltas and lifecycle events but has n
 - An output message is a complete assistant-role message committed to the active session branch that contains at least one user-visible text block. It may be intermediate or final.
 - A phrase is a normalized, user-visible text segment cut from streamed assistant text at a sentence boundary, newline, idle flush, or request-size limit.
 - Excluded content means user messages, tool calls, tool results, thinking blocks, reasoning blocks, system messages, host messages, and hidden metadata.
+- A skipped speech span is content wrapped in `<skiptts>...</skiptts>`. It remains visible in the assistant message but is excluded from TTS input and highlighting.
 - The active branch is the current session branch. Messages from other branches are stale.
 
 ## Usage
 
 Auto-speech is opt-in and TUI-only. `/tts on` enables it and starts eligibility at the current branch tip. Existing history is not replayed. `/tts off` disables auto-speech, cancels active speech, and clears the queue. `/tts stop` cancels active speech and clears the queue without disabling auto-speech. `/tts test` speaks a phrase while disabled, `/tts voice` selects a voice, `/tts status` shows state, and `/tts help` lists commands.
 
-When enabled, assistant text deltas are assembled into phrases and queued in arrival order. A mixed assistant message contributes only its text blocks, in their original order. The extension speaks complete phrases, not individual tokens. A widget above the editor shows the normalized speech transcript and turns words green as playback advances.
+When enabled, assistant text deltas are assembled into phrases and queued in arrival order. A mixed assistant message contributes only its text blocks, in their original order. The extension speaks complete phrases, not individual tokens. Spoken words turn green progressively in the assistant message as playback advances.
+
+Before the agent loop starts, the extension appends a system instruction when auto-speech is enabled. The instruction asks the model to wrap content that should not be read aloud in `<skiptts>` tags. The TUI hides the tags while preserving their content. The stream reducer and final-text normalization remove skipped spans, including tags split across streaming deltas.
 
 ## Shape
 
-One controller owns the active request, FIFO speech queue, branch mark, generation, progress, and last outcome. A pure stream reducer selects text deltas from the active assistant message, ignores thinking and tool-call events, reconciles the authoritative final message, and splits normalized speech into deterministic phrases of at most 1,000 Unicode code points. Boundary modules own settings JSON, the StepFun HTTP SSE request, raw PCM playback, and the TUI widget.
+One controller owns the active request, FIFO speech queue, branch mark, generation, progress, and last outcome. A pure stream reducer selects text deltas from the active assistant message, ignores thinking and tool-call events, reconciles the authoritative final message, and splits normalized speech into deterministic phrases of at most 1,000 Unicode code points. Boundary modules own settings JSON, the StepFun HTTP SSE request, raw PCM playback, and the TUI Markdown highlighter.
+
+The highlighter keeps a bounded history of transcript views so completed messages remain highlighted after newer output starts. Chinese word spans are coalesced before Markdown code fences are emitted, preventing adjacent backtick delimiters from merging.
 
 The client resolves Step provider auth from the live Step Code model registry, falls back to `STEPFUN_API_KEY`, and posts `stepaudio-3-tts` requests to the matching official endpoint. Step Plan uses `https://api.stepfun.ai/step_plan/v1/audio/speech`; pay-as-you-go uses `https://api.stepfun.ai/v1/audio/speech`. It reads bounded SSE responses and decodes raw PCM chunks without logging request text or credentials. The resolved credential is used only for known StepFun endpoints, not an arbitrary model base URL. The player uses `node:child_process.spawn` with `shell: false`, pipes PCM audio over stdin, and receives an environment without the resolved credential.
 
@@ -33,8 +38,11 @@ The client resolves Step provider auth from the live Step Code model registry, f
 - Complete phrases are spoken. Individual tokens and partial words are not sent to TTS.
 - Assistant text is spoken as it streams. The first phrase does not wait for `agent_settled`.
 - `agent_settled` is not a speech trigger, so streamed text is not replayed.
-- A TUI widget shows the normalized transcript and marks words with the theme's success color as playback advances.
-- Word timing inside a phrase is estimated from PCM duration and elapsed playback time. Phrase completion is confirmed by successful player exit.
+- The TUI marks spoken words in the assistant message with the theme's success color as playback advances.
+- Word timing inside a phrase is estimated from PCM duration and elapsed playback time. Han characters use a conservative duration weight, and a phrase cannot complete before synthesis finishes. Phrase completion is confirmed by successful player exit.
+- Chinese sentence punctuation creates phrase boundaries without requiring whitespace. Transcript spacing mirrors the source text so Chinese offsets remain aligned.
+- `<skiptts>` spans are never spoken or highlighted. Their tags are removed from displayed Markdown while their content remains visible.
+- Sending user input stops active speech but preserves completed highlights. Session, branch, and compaction changes still clear them.
 - Fenced code and Markdown noise are removed. Parenthetical words remain, but literal parentheses are removed so StepFun does not treat them as instructions.
 - Replies over 8,000 Unicode code points are skipped rather than truncated.
 - One speech job is active. Queued messages wait for the active job to finish.
@@ -49,7 +57,7 @@ The client resolves Step provider auth from the live Step Code model registry, f
 - Phrase-level SSE synthesis starts audio before the full message is complete at the cost of more requests and small gaps between phrases.
 - A FIFO queue preserves every output message at the cost of latency and possible backlog.
 - Raw PCM stdin playback avoids temporary audio files and exposes exact audio duration, but requires a pipe-capable player configured for signed 16-bit little-endian, 24 kHz, mono input.
-- Green-word timing is estimated within a phrase because StepFun does not return word timestamps.
+- Green-word timing uses grapheme weights and punctuation pauses within a phrase because StepFun does not return word timestamps. Requests containing Han characters select StepFun's documented `zh` language option.
 - The seven official voices are a static catalog. Cloned voice IDs can still be entered directly.
 
 ## Alternatives considered
@@ -72,7 +80,10 @@ Implementation verification must cover all of the following:
 - A failed message does not silently discard later queued messages.
 - SSE frames split across network chunks decode correctly, malformed audio is rejected, and abort cancels the reader.
 - PCM chunks reach the player in order with backpressure, and progress is derived from exact PCM byte duration.
-- The widget turns heard words green, wraps to the terminal width, and never styles thinking or tool-call content.
+- The assistant message turns heard words green progressively, wraps to the terminal width, and never styles thinking, tool-call, or user content.
+- Chinese highlighting emits valid isolated code spans without literal backticks, and completed highlights survive input and newer assistant messages.
+- Chinese sentences split incrementally, and streaming timing never completes a phrase before synthesis finishes.
+- `<skiptts>` instruction injection, streaming filters, final normalization, display tag removal, and highlight exclusion are covered.
 - Text selection, chunking, settings, HTTP mapping, player lifecycle, cancellation, staleness, missing-player guidance, and privacy remain covered.
 - A real `step install` smoke test installs the package into an isolated home and agent directory, then the real Step loader registers `/tts` without network access.
 - A live TUI smoke test resolves Step provider OAuth through a real Step Code context, synthesizes multiple output messages with `stepaudio-3-tts`, and completes default `ffplay` playback in order.

@@ -68,6 +68,51 @@ test("streamed phrases play FIFO and the final message is not replayed", async (
   assert.equal(f.views.at(-1)?.spokenEnd, f.views.at(-1)?.text.length);
 });
 
+test("playback progress emits partial-word highlight offsets", async (t) => {
+  const f = await fixture({ ports: {
+    synthesizeStream: async function* () {
+      yield new Uint8Array(48_000);
+    },
+    playPcmStream: async ({ chunks, onProgress }) => {
+      for await (const _chunk of chunks) void _chunk;
+      onProgress?.({ playedMs: 100, bufferedMs: 1000 });
+      return { kind: "played" };
+    },
+  } });
+  t.after(() => f.controller.shutdown());
+  f.controller.messageUpdate(textDelta("Hello world. "), f.host.ctx);
+  await waitFor(() => f.views.some((entry) => entry.spokenEnd > 0 && entry.spokenEnd < entry.text.length), "partial progress playback");
+  const partial = f.views.find((entry) => entry.spokenEnd > 0 && entry.spokenEnd < entry.text.length);
+  assert.ok(partial);
+  assert.equal(partial.text, "Hello world.");
+  assert.equal(f.views.at(-1)?.spokenEnd, f.views.at(-1)?.text.length);
+});
+
+test("streaming timing never completes a phrase before synthesis finishes", async (t) => {
+  const observed: TranscriptView[] = [];
+  const f = await fixture({ ports: {
+    synthesizeStream: async function* () {
+      yield new Uint8Array(48_000);
+      yield new Uint8Array(48_000);
+    },
+    playPcmStream: async ({ chunks, onProgress }) => {
+      const iterator = chunks[Symbol.asyncIterator]();
+      await iterator.next();
+      onProgress?.({ playedMs: 1000, bufferedMs: 1000 });
+      await iterator.next();
+      await iterator.next();
+      onProgress?.({ playedMs: 2000, bufferedMs: 2000 });
+      return { kind: "played" };
+    },
+    onTranscript: (view) => { observed.push(view); },
+  } });
+  t.after(() => f.controller.shutdown());
+  f.controller.messageUpdate(textDelta("中文。 "), f.host.ctx);
+  await waitFor(() => observed.at(-1)?.spokenEnd === observed.at(-1)?.text.length, "timed playback");
+  assert.ok(observed.some((view) => view.spokenEnd > 0 && view.spokenEnd < view.text.length));
+  assert.equal(observed.at(-1)?.spokenEnd, observed.at(-1)?.text.length);
+});
+
 test("non-streaming message_end fallback speaks final text once", async (t) => {
   const f = await fixture();
   t.after(() => f.controller.shutdown());

@@ -23,6 +23,18 @@ test("StepFun request shape, endpoint, headers, and redirect policy match the co
   assert.deepEqual([...result.bytes], [73, 68, 51, 1, 2, 3]);
 });
 
+test("Chinese speech requests select the documented zh language", async () => {
+  let body: unknown;
+  const fetchImpl: typeof fetch = async (_url, init) => {
+    body = JSON.parse(String(init?.body));
+    return audioResponse();
+  };
+  await synthesize({ text: "你好。", voice: "v" }, { auth: authFromEnv({ STEPFUN_API_KEY: "private-key" }), fetchImpl });
+  assert.deepEqual(body, {
+    model: "stepaudio-3-tts", input: "你好。", voice: "v", language: "zh", response_format: "mp3", markdown_filter: true,
+  });
+});
+
 test("provider endpoint is preserved and env credentials are read per job", async () => {
   const authorizations: string[] = [];
   const urls: string[] = [];

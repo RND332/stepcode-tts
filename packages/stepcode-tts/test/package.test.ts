@@ -26,6 +26,9 @@ test("package manifest and source use the private pi-package contract", () => {
   for (const event of ["message_start", "message_update", "message_end", "input", "session_before_switch", "session_before_fork", "session_before_tree", "session_tree", "session_before_compact", "session_compact", "session_compact_failed", "session_shutdown"]) {
     assert.equal(source.includes(`"${event}"`), true, event);
   }
+  assert.equal(source.includes('pi.on("before_agent_start"'), true);
+  assert.equal(source.includes("appendSkipTtsInstruction"), true);
+  assert.match(source, /pi\.on\("input", wrap\(\(\) => \{ controller\.stop\(\); \}\)\);/);
   for (const forbidden of ["console.", "process.stdout", "process.stderr", "registerTool", "registerFlag", "sessionManager.append", "sendMessage", "sendUserMessage"]) {
     assert.equal(source.includes(forbidden), false, forbidden);
   }

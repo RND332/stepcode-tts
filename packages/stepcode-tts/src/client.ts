@@ -43,6 +43,10 @@ function isAudio(contentType: string): boolean {
   return mediaType.startsWith("audio/") || mediaType === "application/octet-stream";
 }
 
+function languageOption(text: string): { readonly language?: "zh" } {
+  return /\p{Script=Han}/u.test(text) ? { language: "zh" } : {};
+}
+
 async function readAudio(response: Response, signal: AbortSignal): Promise<Uint8Array> {
   if (!response.body) throw new SpeechError("empty_response");
   if (!isAudio(response.headers.get("content-type") ?? "")) {
@@ -103,7 +107,7 @@ export async function synthesize(request: SpeechRequest, options: SynthesizeOpti
       response = await fetchImpl(auth.endpoint, {
         method: "POST",
         headers,
-        body: JSON.stringify({ model: "stepaudio-3-tts", input: request.text, voice: request.voice, response_format: "mp3", markdown_filter: true }),
+        body: JSON.stringify({ model: "stepaudio-3-tts", input: request.text, voice: request.voice, ...languageOption(request.text), response_format: "mp3", markdown_filter: true }),
         redirect: "error",
         signal: controller.signal,
       });
@@ -147,7 +151,7 @@ export async function* synthesizeStream(request: SpeechRequest, options: Synthes
       response = await fetchImpl(auth.endpoint, {
         method: "POST",
         headers,
-        body: JSON.stringify({ model: "stepaudio-3-tts", input: request.text, voice: request.voice, response_format: "pcm", sample_rate: 24000, stream_format: "sse", markdown_filter: true }),
+        body: JSON.stringify({ model: "stepaudio-3-tts", input: request.text, voice: request.voice, ...languageOption(request.text), response_format: "pcm", sample_rate: 24000, stream_format: "sse", markdown_filter: true }),
         redirect: "error",
         signal: controller.signal,
       });

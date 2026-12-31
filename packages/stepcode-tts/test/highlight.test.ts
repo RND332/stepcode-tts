@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { advanceSpokenEnd, estimatePhraseDurationMs, progressOffset, wordSpans } from "../src/highlight.ts";
+import { advanceSpokenEnd, createPhraseTiming, estimatePhraseDurationMs, progressOffset, wordSpans } from "../src/highlight.ts";
 
 test("wordSpans returns UTF-16 offsets for word-like segments only", () => {
   assert.deepEqual(wordSpans("Hello, 世界! 👋"), [
@@ -37,4 +37,36 @@ test("progressOffset clamps playback and interpolates integer offsets", () => {
   assert.equal(progressOffset(10, 20, 1000, 1000), 20);
   assert.equal(progressOffset(10, 20, 2000, 1000), 20);
   assert.equal(progressOffset(10, 20, 100, 0), 10);
+});
+
+test("phrase timing reserves punctuation pauses before advancing", () => {
+  const timing = createPhraseTiming("A. B");
+  assert.equal(timing.estimatedDurationMs, 410);
+  assert.equal(timing.offsetAt(0, 410), 0);
+  assert.equal(timing.offsetAt(60, 410), 1);
+  assert.equal(timing.offsetAt(250, 410), 2);
+  assert.equal(timing.offsetAt(300, 410), 3);
+  assert.equal(timing.offsetAt(350, 410), 3);
+  assert.equal(timing.offsetAt(400, 410), 4);
+  assert.equal(timing.offsetAt(410, 410), 4);
+  assert.equal(timing.offsetAt(410, 410, false), 3);
+});
+
+test("phrase timing gives Han characters a conservative speech weight", () => {
+  assert.ok(estimatePhraseDurationMs("中文") > estimatePhraseDurationMs("ab"));
+});
+
+test("phrase timing scales the same word rhythm to exact PCM duration", () => {
+  const timing = createPhraseTiming("Hello world.");
+  assert.equal(timing.offsetAt(200, 400), timing.offsetAt(400, 800));
+  assert.equal(timing.offsetAt(600, 800), timing.offsetAt(300, 400));
+});
+
+test("phrase timing never splits a grapheme", () => {
+  const text = "👋 emoji";
+  const timing = createPhraseTiming(text);
+  for (let playedMs = 0; playedMs <= 1000; playedMs += 10) {
+    const offset = timing.offsetAt(playedMs, 1000);
+    assert.equal(/[\uD800-\uDBFF]$/u.test(text.slice(0, offset)), false);
+  }
 });

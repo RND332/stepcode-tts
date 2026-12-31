@@ -58,6 +58,12 @@ test("speech preparation removes code, Markdown targets, and literal parentheses
   assert.equal(prepareSpeechText(" \n\t "), "");
 });
 
+test("speech preparation removes skiptts spans and preserves surrounding prose", () => {
+  assert.equal(prepareSpeechText("Read <skiptts>/private/path.ts</skiptts> now."), "Read now.");
+  assert.equal(prepareSpeechText("Before <skiptts>hidden"), "Before");
+  assert.equal(prepareSpeechText("A <skiptts>one</skiptts> B <skiptts>two</skiptts> C"), "A B C");
+});
+
 test("speech selection skips empty and over-8000-code-point text", () => {
   assert.deepEqual(selectionToSpeech(undefined), { kind: "skip", code: "no_assistant" });
   assert.deepEqual(selectionToSpeech({ entryId: "a", text: "```\ncode\n```" }), { kind: "skip", code: "empty_text" });

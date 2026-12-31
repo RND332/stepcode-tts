@@ -1,6 +1,9 @@
 import { MAX_CHUNK_CODE_POINTS, prepareSpeechText } from "./text.ts";
 import type { BranchMark, PhraseDraft } from "./types.ts";
 
+const SKIPTTS_OPEN = "<skiptts>";
+const SKIPTTS_CLOSE = "</skiptts>";
+
 export type StreamReconciliation = "matched" | "suffix_appended" | "mismatch" | "no_deltas";
 
 export interface AssistantStream {
@@ -22,6 +25,10 @@ interface TextBlock {
   line: string;
   plainLine: boolean;
   fence: Fence | undefined;
+  skipInput: string;
+  skipping: boolean;
+  spaceBefore: boolean;
+  emitted: boolean;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -46,7 +53,59 @@ function couldBeFencePrefix(line: string): boolean {
 }
 
 function createBlock(): TextBlock {
-  return { raw: "", pending: "", line: "", plainLine: false, fence: undefined };
+  return { raw: "", pending: "", line: "", plainLine: false, fence: undefined, skipInput: "", skipping: false, spaceBefore: false, emitted: false };
+}
+
+function partialTagSuffix(text: string, tag: string): number {
+  for (let length = Math.min(text.length, tag.length - 1); length > 0; length--) {
+    if (text.endsWith(tag.slice(0, length))) return length;
+  }
+  return 0;
+}
+
+function filterSkipTts(block: TextBlock, text: string): string {
+  block.skipInput += text;
+  const input = block.skipInput;
+  let output = "";
+  let cursor = 0;
+  while (cursor < input.length) {
+    if (block.skipping) {
+      const close = input.indexOf(SKIPTTS_CLOSE, cursor);
+      if (close >= 0) {
+        cursor = close + SKIPTTS_CLOSE.length;
+        block.skipping = false;
+        continue;
+      }
+      const keep = partialTagSuffix(input.slice(cursor), SKIPTTS_CLOSE);
+      block.skipInput = keep > 0 ? input.slice(input.length - keep) : "";
+      return output;
+    }
+    const open = input.indexOf("<", cursor);
+    if (open < 0) {
+      output += input.slice(cursor);
+      block.skipInput = "";
+      return output;
+    }
+    output += input.slice(cursor, open);
+    const rest = input.slice(open);
+    if (rest.startsWith(SKIPTTS_OPEN)) {
+      block.skipping = true;
+      cursor = open + SKIPTTS_OPEN.length;
+      continue;
+    }
+    if (rest.startsWith(SKIPTTS_CLOSE)) {
+      cursor = open + SKIPTTS_CLOSE.length;
+      continue;
+    }
+    if (SKIPTTS_OPEN.startsWith(rest)) {
+      block.skipInput = rest;
+      return output;
+    }
+    output += "<";
+    cursor = open + 1;
+  }
+  block.skipInput = "";
+  return output;
 }
 
 function filterCode(block: TextBlock, text: string): string {
@@ -105,7 +164,9 @@ function normalizedCodePointLength(text: string): number {
 
 function sentenceCut(text: string): number {
   for (let index = 0; index < text.length; index++) {
-    if (/[.!?。！？]/u.test(text.charAt(index)) && /\s/u.test(text.charAt(index + 1))) return index + 1;
+    const character = text.charAt(index);
+    if (/[。！？]/u.test(character)) return index + 1;
+    if (/[.!?]/u.test(character) && /\s/u.test(text.charAt(index + 1))) return index + 1;
   }
   return 0;
 }
@@ -150,12 +211,18 @@ export function createAssistantStream(input: { readonly id: number; readonly gen
     return block;
   };
 
-  const emit = (raw: string, output: PhraseDraft[]): void => {
+  const emit = (block: TextBlock, raw: string, output: PhraseDraft[]): void => {
     const text = prepareSpeechText(raw);
-    if (!text) return;
-    const transcriptStart = transcript.length + (transcript ? 1 : 0);
-    transcript += `${transcript ? " " : ""}${text}`;
+    if (!text) {
+      if (/\s/u.test(raw)) block.spaceBefore = true;
+      return;
+    }
+    const separate = transcript.length > 0 && (!block.emitted || block.spaceBefore || /^\s/u.test(raw));
+    const transcriptStart = transcript.length + (separate ? 1 : 0);
+    transcript += `${separate ? " " : ""}${text}`;
     output.push({ text, transcriptStart, transcriptEnd: transcriptStart + text.length });
+    block.spaceBefore = /\s$/u.test(raw);
+    block.emitted = true;
     emittedCount++;
   };
 
@@ -165,14 +232,14 @@ export function createAssistantStream(input: { readonly id: number; readonly gen
       if (boundary > 0 && normalizedCodePointLength(block.pending.slice(0, boundary)) <= MAX_CHUNK_CODE_POINTS) {
         const raw = block.pending.slice(0, boundary);
         block.pending = block.pending.slice(boundary);
-        emit(raw, output);
+        emit(block, raw, output);
         continue;
       }
       if (normalizedCodePointLength(block.pending) > MAX_CHUNK_CODE_POINTS) {
         const cut = hardCut(block.pending);
         const raw = block.pending.slice(0, cut);
         block.pending = block.pending.slice(cut);
-        emit(raw, output);
+        emit(block, raw, output);
         continue;
       }
       break;
@@ -181,19 +248,23 @@ export function createAssistantStream(input: { readonly id: number; readonly gen
 
   const feed = (block: TextBlock, text: string, output: PhraseDraft[]): void => {
     block.raw += text;
-    block.pending += filterCode(block, text);
+    block.pending += filterSkipTts(block, filterCode(block, text));
     drain(block, output);
   };
 
   const flushBlock = (block: TextBlock, output: PhraseDraft[]): void => {
     block.pending += lineTail(block);
     drain(block, output);
-    if (block.pending) emit(block.pending, output);
+    if (block.pending) emit(block, block.pending, output);
     block.pending = "";
   };
 
   const flushAll = (output: PhraseDraft[]): void => {
     for (const block of blocks.values()) flushBlock(block, output);
+  };
+
+  const markBlockBoundary = (): void => {
+    for (const block of blocks.values()) if (block.emitted) block.spaceBefore = true;
   };
 
   const streamedRaw = (): string => Array.from(blocks.values(), (block) => block.raw).join("\n");
@@ -222,8 +293,10 @@ export function createAssistantStream(input: { readonly id: number; readonly gen
         if (typeof update.contentIndex === "number" && Number.isInteger(update.contentIndex) && update.contentIndex >= 0) blockFor(update.contentIndex);
       } else if (update.type === "text_end") {
         flushAll(output);
+        markBlockBoundary();
       } else if (update.type === "toolcall_start") {
         flushAll(output);
+        markBlockBoundary();
       }
       return output;
     },

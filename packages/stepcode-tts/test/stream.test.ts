@@ -52,6 +52,29 @@ test("stream emits sentence boundaries incrementally with UTF-16 transcript offs
   assert.deepEqual(stream.flush(), []);
 });
 
+test("stream emits Chinese sentences without waiting for whitespace", () => {
+  const stream = create();
+  assert.deepEqual(texts(stream.push(delta(0, "第一句。第二句。"))), ["第一句。", "第二句。"]);
+  assert.equal(stream.transcript, "第一句。第二句。");
+});
+
+test("stream preserves source spacing across idle flushes", () => {
+  const stream = create();
+  assert.deepEqual(texts(stream.push(delta(0, "Hel"))), []);
+  assert.deepEqual(texts(stream.flush()), ["Hel"]);
+  assert.deepEqual(texts(stream.push(delta(0, "lo."))), []);
+  assert.deepEqual(texts(stream.flush()), ["lo."]);
+  assert.equal(stream.transcript, "Hello.");
+});
+
+test("stream never speaks skiptts content split across deltas", () => {
+  const stream = create();
+  assert.deepEqual(texts(stream.push(delta(0, "Before <ski"))), []);
+  assert.deepEqual(texts(stream.push(delta(0, "ptts>/private/path.ts</ski"))), []);
+  assert.deepEqual(texts(stream.push(delta(0, "ptts> after. "))), ["Before after."]);
+  assert.equal(stream.transcript, "Before after.");
+});
+
 test("stream tracks multiple text blocks in first-seen order", () => {
   const stream = create();
   assert.deepEqual(stream.push(delta(0, "First block.")), []);
@@ -107,7 +130,7 @@ test("stream enforces a grapheme-safe normalized hard limit", () => {
   const first = stream.push(delta(0, "a".repeat(1001)));
   assert.deepEqual(texts(first), ["a".repeat(1000)]);
   assert.deepEqual(texts(stream.flush()), ["a"]);
-  assert.equal(stream.transcript.length, 1002);
+  assert.equal(stream.transcript.length, 1001);
 
   const emoji = create();
   const emojiPhrases = emoji.push(delta(0, "👋".repeat(1001)));

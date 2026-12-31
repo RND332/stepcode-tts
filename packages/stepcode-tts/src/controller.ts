@@ -1,6 +1,6 @@
 import { authFromEnv, type SpeechAuth } from "./auth.ts";
 import { SpeechError, synthesizeStream } from "./client.ts";
-import { advanceSpokenEnd, estimatePhraseDurationMs, progressOffset, wordSpans } from "./highlight.ts";
+import { createPhraseTiming, wordSpans } from "./highlight.ts";
 import { playPcmStream } from "./player.ts";
 import type { SettingsStore } from "./settings.ts";
 import { createAssistantStream, type AssistantStream } from "./stream.ts";
@@ -209,6 +209,7 @@ export function createController(ports: ControllerPorts): Controller {
         return;
       }
       const signal = AbortSignal.any([job.abort.signal, ctx.signal ?? job.abort.signal]);
+      const timing = createPhraseTiming(phrase.text);
       let totalBytes = 0;
       let synthesisDone = false;
       const chunks = (async function* (): AsyncGenerator<Uint8Array> {
@@ -229,9 +230,9 @@ export function createController(ports: ControllerPorts): Controller {
         onProgress: (progress) => {
           if (!isCurrent(item, job)) return;
           const bufferedMs = totalBytes / PCM_BYTES_PER_SECOND * 1000;
-          const durationMs = synthesisDone ? bufferedMs : Math.max(estimatePhraseDurationMs(phrase.text), bufferedMs);
-          const target = progressOffset(phrase.transcriptStart, phrase.transcriptEnd, progress.playedMs, durationMs);
-          stream.spokenEnd = advanceSpokenEnd(stream.reducer.transcript, stream.spokenEnd, target);
+          const durationMs = synthesisDone ? bufferedMs : Math.max(timing.estimatedDurationMs, bufferedMs);
+          const target = phrase.transcriptStart + timing.offsetAt(progress.playedMs, durationMs, synthesisDone);
+          stream.spokenEnd = Math.max(stream.spokenEnd, Math.min(stream.reducer.transcript.length, target));
           emitTranscript(stream);
         },
       });

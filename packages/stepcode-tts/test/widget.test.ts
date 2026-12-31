@@ -1,75 +1,128 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createSpeechWidget, renderSpeechWidget } from "../src/widget.ts";
+import { createSpeechHighlighter, highlightMarkdown, SPEECH_MARKER } from "../src/widget.ts";
 import type { TranscriptView } from "../src/types.ts";
 
-const theme = { fg: (color: "success" | "text" | "muted", text: string) => `[${color}]${text}[/${color}]` };
-
-function visible(lines: readonly string[]): readonly string[] {
-  return lines.map((line) => line.replace(/\[[a-z]+\]|\[\/[a-z]+\]/g, ""));
+function view(text: string, spokenEnd: number): TranscriptView {
+  return { text, spokenEnd, state: "speaking" };
 }
 
-test("renderSpeechWidget colors spoken and pending words", () => {
-  const view: TranscriptView = { text: "Hello world", spokenEnd: 5, state: "speaking" };
-  assert.deepEqual(renderSpeechWidget({ view, width: 80, theme }), [
-    "[muted]TTS [/muted][success]Hello[/success] [text]world[/text]",
-  ]);
+test("highlightMarkdown marks spoken words in the assistant Markdown", () => {
+  assert.equal(highlightMarkdown("Hello world", view("Hello world", 5)), `\`${SPEECH_MARKER}Hello\` world`);
 });
 
-test("renderSpeechWidget wraps at widths without exceeding them", () => {
-  const view: TranscriptView = { text: "Hello world again", spokenEnd: 5, state: "speaking" };
-  const lines = renderSpeechWidget({ view, width: 12, theme });
-  assert.deepEqual(visible(lines), ["TTS Hello", "world again"]);
-  assert.ok(lines.every((line) => visible([line])[0]!.length <= 12));
+test("highlightMarkdown fills the current word progressively", () => {
+  assert.equal(highlightMarkdown("Hello world", view("Hello world", 3)), `\`${SPEECH_MARKER}Hel\`lo world`);
+  assert.equal(highlightMarkdown("Hello world", view("Hello world", 8)), `\`${SPEECH_MARKER}Hello\` \`${SPEECH_MARKER}wo\`rld`);
 });
 
-test("renderSpeechWidget splits long words by grapheme", () => {
-  const view: TranscriptView = { text: "👋👋👋👋👋👋👋👋👋", spokenEnd: 0, state: "speaking" };
-  const lines = renderSpeechWidget({ view, width: 6, theme });
-  assert.deepEqual(visible(lines), ["TTS 👋👋", "👋👋👋👋👋👋", "👋"]);
-  assert.ok(lines.every((line) => Array.from(visible([line])[0] ?? "").length <= 6));
+test("highlightMarkdown maps normalized offsets through Markdown links", () => {
+  const markdown = "Read [the guide](https://example.com) now.";
+  const transcript = "Read the guide now.";
+  assert.equal(
+    highlightMarkdown(markdown, view(transcript, 8)),
+    `\`${SPEECH_MARKER}Read\` [\`${SPEECH_MARKER}the\` guide](https://example.com) now.`,
+  );
 });
 
-test("renderSpeechWidget shows at most the last eight wrapped lines", () => {
-  const view: TranscriptView = { text: Array.from({ length: 14 }, (_, index) => `word${index}`).join(" "), spokenEnd: 0, state: "waiting" };
-  const lines = renderSpeechWidget({ view, width: 10, theme });
-  assert.equal(lines.length, 8);
-  assert.ok(visible(lines).at(-1)?.includes("word13"));
+test("highlightMarkdown never marks fenced code", () => {
+  const markdown = "Before.\n```js\nhidden words\n```\nAfter.";
+  assert.equal(
+    highlightMarkdown(markdown, view("Before. After.", 7)),
+    `\`${SPEECH_MARKER}Before\`.\n\`\`\`js\nhidden words\n\`\`\`\nAfter.`,
+  );
 });
 
-test("renderSpeechWidget handles narrow and empty views", () => {
-  const empty: TranscriptView = { text: "", spokenEnd: 0, state: "waiting" };
-  assert.deepEqual(renderSpeechWidget({ view: empty, width: 80, theme }), ["[muted]TTS [/muted]"]);
-  assert.deepEqual(renderSpeechWidget({ view: empty, width: 3, theme }), []);
+test("highlightMarkdown reuses existing inline code spans", () => {
+  const markdown = "Use `Hello world` now.";
+  assert.equal(
+    highlightMarkdown(markdown, view("Use `Hello world` now.".replaceAll("`", ""), 9)),
+    `\`${SPEECH_MARKER}Use\` \`${SPEECH_MARKER}Hello world\` now.`,
+  );
 });
 
-test("speech widget attaches once, stores plain views, renders, and clears", () => {
+test("highlightMarkdown waits for an inline code word to finish", () => {
+  const markdown = "Use `Hello world` now.";
+  assert.equal(
+    highlightMarkdown(markdown, view("Use Hello world now.", 7)),
+    `\`${SPEECH_MARKER}Use\` \`Hello world\` now.`,
+  );
+});
+
+test("highlightMarkdown maps later text blocks by transcript offset", () => {
+  assert.equal(
+    highlightMarkdown("Second block.", view("First block. Second block.", 19)),
+    `\`${SPEECH_MARKER}Second\` block.`,
+  );
+});
+
+test("highlightMarkdown leaves pending and unmatched messages unchanged", () => {
+  const markdown = "Hello world";
+  assert.equal(highlightMarkdown(markdown, undefined), markdown);
+  assert.equal(highlightMarkdown(markdown, view("Hello world", 0)), markdown);
+  assert.equal(highlightMarkdown(markdown, view("Different text.", 5)), markdown);
+});
+
+test("highlightMarkdown coalesces adjacent Chinese words into one code span", () => {
+  const text = "把手机留在屋里。";
+  assert.equal(highlightMarkdown(text, view(text, 7)), `\`${SPEECH_MARKER}把手机留在屋里\`。`);
+});
+
+test("highlightMarkdown separates generated fences from adjacent inline code", () => {
+  const markdown = "中文`npm`中文";
+  const text = "中文npm中文";
+  assert.equal(
+    highlightMarkdown(markdown, view(text, text.length)),
+    `\`${SPEECH_MARKER}中文\`\u200b\`${SPEECH_MARKER}npm\`\u200b\`${SPEECH_MARKER}中文\``,
+  );
+});
+
+test("highlightMarkdown never marks skiptts content", () => {
+  const markdown = "Read <skiptts>/private/path.ts</skiptts> now.";
+  const text = "Read now.";
+  assert.equal(highlightMarkdown(markdown, view(text, text.length)), `\`${SPEECH_MARKER}Read\` <skiptts>/private/path.ts</skiptts> \`${SPEECH_MARKER}now\`.`);
+});
+
+test("speech highlighter attaches a hidden render trigger and clears its view", () => {
   interface Component { render(width: number): string[]; invalidate(): void }
-  interface Factory { (tui: { requestRender(): void }, theme: typeof theme): Component }
+  interface Factory { (tui: { requestRender(force?: boolean): void }, theme: unknown): Component }
   let factory: Factory | undefined;
+  let attachments = 0;
   let renders = 0;
-  const placements: string[] = [];
   const ui = {
     setWidget(id: string, nextFactory: Factory, options: { placement: "aboveEditor" }) {
       assert.equal(id, "tts");
+      assert.equal(options.placement, "aboveEditor");
       factory = nextFactory;
-      placements.push(options.placement);
+      attachments++;
     },
   };
-  const widget = createSpeechWidget();
-  widget.attach(ui);
-  widget.attach(ui);
-  assert.deepEqual(placements, ["aboveEditor"]);
+  const highlighter = createSpeechHighlighter();
+  highlighter.attach(ui);
+  highlighter.attach(ui);
+  assert.equal(attachments, 1);
   assert.ok(factory);
 
-  const component = factory({ requestRender: () => { renders++; } }, theme);
-  const view: TranscriptView = { text: "Hello", spokenEnd: 5, state: "speaking" };
-  widget.update(view);
-  assert.equal(renders, 1);
-  assert.deepEqual(component.render(80), ["[muted]TTS [/muted][success]Hello[/success]"]);
-  component.invalidate();
-  assert.deepEqual(component.render(80), ["[muted]TTS [/muted][success]Hello[/success]"]);
-  widget.clear();
-  assert.equal(renders, 2);
+  const component = factory({ requestRender: () => { renders++; } }, {});
   assert.deepEqual(component.render(80), []);
+  highlighter.update(view("Hello", 5));
+  assert.equal(renders, 1);
+  assert.equal(highlighter.transform("Hello"), `\`${SPEECH_MARKER}Hello\``);
+  assert.deepEqual(component.render(80), []);
+  highlighter.clear();
+  assert.equal(renders, 2);
+  assert.equal(highlighter.transform("Hello"), "Hello");
+});
+
+test("speech highlighter keeps completed messages green after a new view", () => {
+  const highlighter = createSpeechHighlighter();
+  highlighter.update(view("First", 5));
+  highlighter.update(view("Second", 0));
+  assert.equal(highlighter.transform("First"), `\`${SPEECH_MARKER}First\``);
+  assert.equal(highlighter.transform("Second"), "Second");
+});
+
+test("speech highlighter hides skiptts tags but keeps their content visible", () => {
+  const highlighter = createSpeechHighlighter();
+  assert.equal(highlighter.transform("Read <skiptts>/private/path.ts</skiptts> now."), "Read /private/path.ts now.");
 });
