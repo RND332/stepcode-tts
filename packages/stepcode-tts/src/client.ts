@@ -4,6 +4,9 @@ import type { AudioResult, SpeechRequest } from "./types.ts";
 
 export const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 export const REQUEST_TIMEOUT_MS = 30_000;
+const DEFAULT_MAX_ATTEMPTS = 3;
+const RETRY_BASE_DELAY_MS = 100;
+const RETRY_MAX_DELAY_MS = 1_000;
 
 export type SpeechErrorCode =
   | "auth_missing" | "http_error" | "auth_error" | "rate_limited" | "upstream_error"
@@ -12,7 +15,7 @@ export type SpeechErrorCode =
 
 export class SpeechError extends Error {
   readonly code: SpeechErrorCode;
-  readonly status?: number;
+  readonly status?: number | undefined;
   constructor(code: SpeechErrorCode, status?: number) {
     super("Speech request failed.");
     this.name = "SpeechError";
@@ -22,11 +25,13 @@ export class SpeechError extends Error {
 }
 
 export interface SynthesizeOptions {
-  readonly auth?: SpeechAuth;
-  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly auth?: SpeechAuth | undefined;
+  readonly env?: Readonly<Record<string, string | undefined>> | undefined;
   readonly signal?: AbortSignal;
   readonly fetchImpl?: typeof globalThis.fetch;
   readonly timeoutMs?: number;
+  readonly maxAttempts?: number | undefined;
+  readonly sleep?: ((delayMs: number) => Promise<void> | void) | undefined;
 }
 
 export interface SynthesizeStreamOptions extends SynthesizeOptions {}
@@ -43,11 +48,71 @@ function isAudio(contentType: string): boolean {
   return mediaType.startsWith("audio/") || mediaType === "application/octet-stream";
 }
 
+function isRetryable(error: SpeechError): boolean {
+  return error.code === "network_error" || error.code === "timeout" || error.code === "rate_limited" || error.code === "upstream_error" || error.code === "incomplete_stream";
+}
+
+function retryAfterMs(value: string | null): number | undefined {
+  if (value === null || value.trim() === "") return undefined;
+  const seconds = Number(value);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    const delayMs = seconds * 1_000;
+    return Number.isFinite(delayMs) ? delayMs : undefined;
+  }
+  const timestamp = Date.parse(value);
+  return Number.isFinite(timestamp) ? Math.max(0, timestamp - Date.now()) : undefined;
+}
+
+function retryDelayMs(response: Response | undefined, retryIndex: number): number {
+  return retryAfterMs(response?.headers.get("retry-after") ?? null) ?? Math.min(RETRY_BASE_DELAY_MS * 2 ** retryIndex, RETRY_MAX_DELAY_MS);
+}
+
+function attemptLimit(value: number | undefined): number {
+  if (value === undefined || !Number.isFinite(value)) return DEFAULT_MAX_ATTEMPTS;
+  return Math.max(1, Math.floor(value));
+}
+
+function speechFailure(error: unknown, timedOut: boolean, aborted: boolean): SpeechError {
+  if (timedOut) return new SpeechError("timeout");
+  if (aborted) return new SpeechError("aborted");
+  return error instanceof SpeechError ? error : new SpeechError("network_error");
+}
+
+async function waitForRetry(delayMs: number, signal: AbortSignal | undefined, sleep: ((delayMs: number) => Promise<void> | void) | undefined): Promise<void> {
+  if (signal?.aborted) throw new SpeechError("aborted");
+  if (!sleep) {
+    await new Promise<void>((resolve, reject) => {
+      const onAbort = () => { clearTimeout(timer); reject(new SpeechError("aborted")); };
+      const timer = setTimeout(() => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+      }, delayMs);
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+    return;
+  }
+  if (!signal) {
+    await sleep(delayMs);
+    return;
+  }
+  let onAbort: (() => void) | undefined;
+  const aborted = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(new SpeechError("aborted"));
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    await Promise.race([sleep(delayMs), aborted]);
+    if (signal.aborted) throw new SpeechError("aborted");
+  } finally {
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+  }
+}
+
 function languageOption(text: string): { readonly language?: "zh" } {
   return /\p{Script=Han}/u.test(text) ? { language: "zh" } : {};
 }
 
-async function readAudio(response: Response, signal: AbortSignal): Promise<Uint8Array> {
+async function readAudio(response: Response, signal: AbortSignal, onAudio: () => void): Promise<Uint8Array> {
   if (!response.body) throw new SpeechError("empty_response");
   if (!isAudio(response.headers.get("content-type") ?? "")) {
     await response.body.cancel().catch(() => undefined);
@@ -64,6 +129,7 @@ async function readAudio(response: Response, signal: AbortSignal): Promise<Uint8
       const { done, value } = await reader.read();
       if (done) break;
       if (!value || value.byteLength === 0) continue;
+      onAudio();
       total += value.byteLength;
       if (total > MAX_RESPONSE_BYTES) throw new SpeechError("response_too_large");
       chunks.push(value);
@@ -91,14 +157,22 @@ export async function synthesize(request: SpeechRequest, options: SynthesizeOpti
   const auth = options.auth ?? authFromEnv(options.env);
   if (!auth) throw new SpeechError("auth_missing");
   if (options.signal?.aborted) throw new SpeechError("aborted");
-  const controller = new AbortController();
-  let timedOut = false;
-  const timeout = setTimeout(() => { timedOut = true; controller.abort(); }, options.timeoutMs ?? REQUEST_TIMEOUT_MS);
-  const abort = () => controller.abort();
-  options.signal?.addEventListener("abort", abort, { once: true });
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
-  try {
-    let response: Response;
+  const maxAttempts = attemptLimit(options.maxAttempts);
+  const sleep = options.sleep;
+  for (let attempt = 0; ; attempt++) {
+    if (options.signal?.aborted) throw new SpeechError("aborted");
+    const controller = new AbortController();
+    let timedOut = false;
+    const timeout = setTimeout(() => { timedOut = true; controller.abort(); }, options.timeoutMs ?? REQUEST_TIMEOUT_MS);
+    const abort = () => controller.abort();
+    options.signal?.addEventListener("abort", abort, { once: true });
+    const cleanup = () => {
+      clearTimeout(timeout);
+      options.signal?.removeEventListener("abort", abort);
+    };
+    let response: Response | undefined;
+    let audioStarted = false;
     try {
       const headers = new Headers(auth.headers);
       headers.set("Content-Type", "application/json");
@@ -111,23 +185,25 @@ export async function synthesize(request: SpeechRequest, options: SynthesizeOpti
         redirect: "error",
         signal: controller.signal,
       });
-    } catch (error) {
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => undefined);
+        throw statusError(response.status);
+      }
+      const bytes = await readAudio(response, controller.signal, () => { audioStarted = true; });
       if (timedOut) throw new SpeechError("timeout");
       if (controller.signal.aborted) throw new SpeechError("aborted");
-      void error;
-      throw new SpeechError("network_error");
+      return { bytes, contentType: response.headers.get("content-type") ?? "audio/mpeg" };
+    } catch (error) {
+      const failure = speechFailure(error, timedOut, controller.signal.aborted);
+      cleanup();
+      if (!audioStarted && isRetryable(failure) && attempt + 1 < maxAttempts && !options.signal?.aborted) {
+        await waitForRetry(retryDelayMs(response, attempt), options.signal, sleep);
+        continue;
+      }
+      throw failure;
+    } finally {
+      cleanup();
     }
-    if (!response.ok) {
-      await response.body?.cancel().catch(() => undefined);
-      throw statusError(response.status);
-    }
-    const bytes = await readAudio(response, controller.signal);
-    if (timedOut) throw new SpeechError("timeout");
-    if (controller.signal.aborted) throw new SpeechError("aborted");
-    return { bytes, contentType: response.headers.get("content-type") ?? "audio/mpeg" };
-  } finally {
-    clearTimeout(timeout);
-    options.signal?.removeEventListener("abort", abort);
   }
 }
 
@@ -135,14 +211,33 @@ export async function* synthesizeStream(request: SpeechRequest, options: Synthes
   const auth = options.auth ?? authFromEnv(options.env);
   if (!auth) throw new SpeechError("auth_missing");
   if (options.signal?.aborted) throw new SpeechError("aborted");
-  const controller = new AbortController();
-  let timedOut = false;
-  const timeout = setTimeout(() => { timedOut = true; controller.abort(); }, options.timeoutMs ?? REQUEST_TIMEOUT_MS);
-  const abort = () => controller.abort();
-  options.signal?.addEventListener("abort", abort, { once: true });
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
-  try {
-    let response: Response;
+  const maxAttempts = attemptLimit(options.maxAttempts);
+  const sleep = options.sleep;
+  for (let attempt = 0; ; attempt++) {
+    if (options.signal?.aborted) throw new SpeechError("aborted");
+    const controller = new AbortController();
+    let timedOut = false;
+    const timeout = setTimeout(() => { timedOut = true; controller.abort(); }, options.timeoutMs ?? REQUEST_TIMEOUT_MS);
+    const abort = () => controller.abort();
+    options.signal?.addEventListener("abort", abort, { once: true });
+    let response: Response | undefined;
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    let onAbort: (() => void) | undefined;
+    let cleanedUp = false;
+    const cleanup = async () => {
+      if (cleanedUp) return;
+      cleanedUp = true;
+      clearTimeout(timeout);
+      options.signal?.removeEventListener("abort", abort);
+      if (onAbort) controller.signal.removeEventListener("abort", onAbort);
+      if (reader) {
+        await reader.cancel().catch(() => undefined);
+        reader.releaseLock();
+      }
+      await response?.body?.cancel().catch(() => undefined);
+    };
+    let audioStarted = false;
     try {
       const headers = new Headers(auth.headers);
       headers.set("Content-Type", "application/json");
@@ -155,48 +250,43 @@ export async function* synthesizeStream(request: SpeechRequest, options: Synthes
         redirect: "error",
         signal: controller.signal,
       });
-    } catch (error) {
-      if (timedOut) throw new SpeechError("timeout");
-      if (controller.signal.aborted) throw new SpeechError("aborted");
-      void error;
-      throw new SpeechError("network_error");
-    }
-    if (!response.ok) {
-      await response.body?.cancel().catch(() => undefined);
-      throw statusError(response.status);
-    }
-    const contentType = response.headers.get("content-type") ?? "";
-    if (contentType.split(";", 1)[0]?.trim().toLowerCase() !== "text/event-stream") {
-      await response.body?.cancel().catch(() => undefined);
-      throw new SpeechError("invalid_stream");
-    }
-    if (!response.body) throw new SpeechError("empty_response");
-    const reader = response.body.getReader();
-    const decoder = createSseDecoder();
-    const textDecoder = new TextDecoder();
-    let rawBytes = 0;
-    let audioBytes = 0;
-    let terminal = false;
-    const onAbort = () => { void reader.cancel().catch(() => undefined); };
-    controller.signal.addEventListener("abort", onAbort, { once: true });
-    const consume = function* (events: readonly SseEvent[]): Generator<Uint8Array> {
-      for (const event of events) {
-        if (event.kind === "audio") {
-          audioBytes += event.bytes.byteLength;
-          if (audioBytes > MAX_RESPONSE_BYTES) throw new SpeechError("response_too_large");
-          yield event.bytes;
-        } else if (event.kind === "done") {
-          terminal = true;
-          return;
-        } else {
-          throw new SpeechError(event.code);
-        }
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => undefined);
+        throw statusError(response.status);
       }
-    };
-    try {
+      const contentType = response.headers.get("content-type") ?? "";
+      if (contentType.split(";", 1)[0]?.trim().toLowerCase() !== "text/event-stream") {
+        await response.body?.cancel().catch(() => undefined);
+        throw new SpeechError("invalid_stream");
+      }
+      if (!response.body) throw new SpeechError("empty_response");
+      const bodyReader = response.body.getReader();
+      reader = bodyReader;
+      const decoder = createSseDecoder();
+      const textDecoder = new TextDecoder();
+      let rawBytes = 0;
+      let audioBytes = 0;
+      let terminal = false;
+      onAbort = () => { void bodyReader.cancel().catch(() => undefined); };
+      controller.signal.addEventListener("abort", onAbort, { once: true });
+      const consume = function* (events: readonly SseEvent[]): Generator<Uint8Array> {
+        for (const event of events) {
+          if (event.kind === "audio") {
+            audioBytes += event.bytes.byteLength;
+            if (audioBytes > MAX_RESPONSE_BYTES) throw new SpeechError("response_too_large");
+            audioStarted = true;
+            yield event.bytes;
+          } else if (event.kind === "done") {
+            terminal = true;
+            return;
+          } else {
+            throw new SpeechError(event.code);
+          }
+        }
+      };
       while (!terminal) {
         if (controller.signal.aborted) throw new SpeechError(timedOut ? "timeout" : "aborted");
-        const { done, value } = await reader.read();
+        const { done, value } = await bodyReader.read();
         if (done) break;
         rawBytes += value.byteLength;
         if (rawBytes > MAX_RESPONSE_BYTES * 2) throw new SpeechError("response_too_large");
@@ -212,18 +302,17 @@ export async function* synthesizeStream(request: SpeechRequest, options: Synthes
       if (audioBytes === 0) throw new SpeechError("empty_response");
       if (timedOut) throw new SpeechError("timeout");
       if (controller.signal.aborted) throw new SpeechError("aborted");
+      return;
     } catch (error) {
-      await reader.cancel().catch(() => undefined);
-      if (timedOut) throw new SpeechError("timeout");
-      if (controller.signal.aborted) throw new SpeechError("aborted");
-      if (error instanceof SpeechError) throw error;
-      throw new SpeechError("network_error");
+      const failure = speechFailure(error, timedOut, controller.signal.aborted);
+      await cleanup();
+      if (!audioStarted && isRetryable(failure) && attempt + 1 < maxAttempts && !options.signal?.aborted) {
+        await waitForRetry(retryDelayMs(response, attempt), options.signal, sleep);
+        continue;
+      }
+      throw failure;
     } finally {
-      controller.signal.removeEventListener("abort", onAbort);
-      reader.releaseLock();
+      await cleanup();
     }
-  } finally {
-    clearTimeout(timeout);
-    options.signal?.removeEventListener("abort", abort);
   }
 }

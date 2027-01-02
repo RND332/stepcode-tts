@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { assistant, fakeHost } from "./helpers.ts";
-import { captureBranch, chunkSpeechText, prepareSpeechText, selectFinalAssistant, selectionToSpeech } from "../src/text.ts";
+import { captureBranch, hardCutSpeechText, prepareSpeechText, selectFinalAssistant, selectionToSpeech } from "../src/text.ts";
 
 test("branch baseline selects only a new final assistant and rejects old entries", () => {
   const old = { id: "old", type: "message", message: assistant("Old reply.") };
@@ -71,38 +71,39 @@ test("speech selection skips empty and over-8000-code-point text", () => {
   assert.equal(selectionToSpeech({ entryId: "a", text: "😀".repeat(8000) }).kind, "ready");
 });
 
-test("chunking handles 1000 and 1001 code points deterministically", () => {
+test("hard cuts handle 1000 and 1001 code points deterministically", () => {
   const exact = "a".repeat(1000);
-  assert.deepEqual(chunkSpeechText(exact), [exact]);
+  assert.equal(hardCutSpeechText(exact), exact);
   const over = `${exact}b`;
-  const chunks = chunkSpeechText(over);
-  assert.deepEqual(chunks, [`${exact}`, "b"]);
-  assert.deepEqual(chunks, chunkSpeechText(over));
-  assert.equal(chunks.join(""), over);
-  for (const chunk of chunks) assert.ok(Array.from(chunk).length <= 1000);
+  assert.equal(hardCutSpeechText(over), exact);
+  assert.equal(hardCutSpeechText(over), hardCutSpeechText(over));
 });
 
-test("chunking keeps emoji and combining-mark graphemes intact", () => {
+test("hard cuts keep emoji and combining-mark graphemes intact", () => {
   const family = "👨‍👩‍👧‍👦";
   const combined = "e\u0301";
   const text = `${family.repeat(300)}${combined.repeat(300)}`;
-  const chunks = chunkSpeechText(text, 100);
-  assert.equal(chunks.join(""), text);
-  for (const chunk of chunks) assert.ok(Array.from(chunk).length <= 100);
   const segments = new Intl.Segmenter(undefined, { granularity: "grapheme" });
   const expected = [...segments.segment(text)].map((entry) => entry.segment);
-  const actual = chunks.flatMap((chunk) => [...segments.segment(chunk)].map((entry) => entry.segment));
-  assert.deepEqual(actual, expected);
+  const actual = [...segments.segment(hardCutSpeechText(text, 100))].map((entry) => entry.segment);
+  assert.deepEqual(actual, expected.slice(0, actual.length));
+  assert.ok(Array.from(hardCutSpeechText(text, 100)).length <= 100);
 });
 
-test("chunking prefers CJK sentence and word boundaries and splits long tokens", () => {
-  const cjk = `${"甲".repeat(999)}。${"乙".repeat(100)}`;
-  assert.deepEqual(chunkSpeechText(cjk), [`${"甲".repeat(999)}。`, "乙".repeat(100)]);
+test("hard cuts prefer word boundaries and split long tokens", () => {
   const words = "word ".repeat(400);
-  const chunks = chunkSpeechText(words);
-  assert.equal(chunks.join(""), words);
-  assert.ok(chunks.every((chunk) => Array.from(chunk).length <= 1000));
-  assert.ok(chunks[0]?.endsWith(" "));
+  assert.ok(hardCutSpeechText(words).endsWith(" "));
+  assert.ok(Array.from(hardCutSpeechText(words)).length <= 1000);
   const longToken = "x".repeat(2501);
-  assert.deepEqual(chunkSpeechText(longToken), [longToken.slice(0, 1000), longToken.slice(1000, 2000), longToken.slice(2000)]);
+  assert.equal(hardCutSpeechText(longToken), longToken.slice(0, 1000));
+});
+
+test("hard cuts return under-limit input unchanged, including trailing spaces", () => {
+  assert.equal(hardCutSpeechText("Hello world"), "Hello world");
+  assert.equal(hardCutSpeechText("Hello world   "), "Hello world   ");
+});
+
+test("hard cuts move a straddling word back to the last whitespace boundary", () => {
+  const prefix = "a".repeat(995);
+  assert.equal(hardCutSpeechText(`${prefix} bcdef`), `${prefix} `);
 });

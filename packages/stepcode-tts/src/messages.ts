@@ -30,7 +30,7 @@ export const MESSAGES = {
   previewConfirmMessage: "Stop current speech and start the preview?",
   previewStarted: "Speech preview started.",
   previewFinished: "Speech preview finished.",
-  replyTooLong: "Speech reply is too long. Only the eligible prefix will be spoken.",
+  replyTooLong: "Speech stopped at the 8,000-character eligible text limit. The rest was not spoken.",
   transcriptChanged: "Speech text changed while streaming.",
   alreadyIdle: "Speech is already idle.",
   menuStatus: "Show detailed TTS status",
@@ -180,7 +180,7 @@ export type VoiceChoice =
   | { readonly kind: "custom" };
 
 export function voiceChoices(current: string): ReadonlyArray<{ readonly choice: VoiceChoice; readonly label: string }> {
-  const official = VOICES.map((entry) => ({
+  const official: Array<{ readonly choice: VoiceChoice; readonly label: string }> = VOICES.map((entry) => ({
     choice: { kind: "voice", id: entry.id } satisfies VoiceChoice,
     label: voiceOptionLabel(entry.id, entry.label, current),
   }));
@@ -194,11 +194,11 @@ export function voiceChoices(current: string): ReadonlyArray<{ readonly choice: 
 export type SettingsMenuAction = "toggle" | "voice" | "preview" | "stop" | "player" | "auth" | "path" | "status" | "done";
 
 export function settingsMenuChoices(status: StatusView): ReadonlyArray<{ readonly action: SettingsMenuAction; readonly label: string }> {
-  const choices = [
+  const choices: Array<{ readonly action: SettingsMenuAction; readonly label: string }> = [
     { action: "toggle", label: `Auto-speech: ${status.enabled ? "On" : "Off"} (${status.enabled ? "turn off" : "turn on"})` },
     { action: "voice", label: `Voice: ${voiceLabel(status.voice)} (${status.voice}) (change)` },
     { action: "preview", label: MESSAGES.previewTitle },
-  ] satisfies ReadonlyArray<{ readonly action: SettingsMenuAction; readonly label: string }>;
+  ];
   if (status.activity.kind === "speaking" || status.activity.queued > 0) choices.push({ action: "stop", label: "Stop speech" });
   choices.push(
     { action: "player", label: `Player command: ${status.playerCommand || "Unavailable"}` },

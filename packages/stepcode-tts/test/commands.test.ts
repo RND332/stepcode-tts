@@ -188,6 +188,19 @@ test("settings and voice pickers fail safely without a TUI", async () => {
   assert.equal(f.notices[1]?.message, MESSAGES.voicePickerUnavailable);
 });
 
+test("settings and voice pickers require TUI mode even when hasUI is true", async () => {
+  for (const mode of ["rpc", "print"]) {
+    const f = fixture();
+    const ctx = { ...fakeHost().ctx, mode, hasUI: true };
+    await run("settings", f, ctx);
+    await run("voice", f, ctx);
+    assert.equal(f.selects.length, 0);
+    assert.equal(f.statusCalls(), 1);
+    assert.equal(f.notices[0]?.message, MESSAGES.settingsUnavailable);
+    assert.equal(f.notices[1]?.message, MESSAGES.voicePickerUnavailable);
+  }
+});
+
 test("enable reports saved state and warns when authentication is missing", async () => {
   const f = fixture({ auth: "missing" });
   await run("on", f);

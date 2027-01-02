@@ -2,6 +2,7 @@ import type { BranchEntry, BranchMark } from "./types.ts";
 
 export const MAX_SPEECH_CODE_POINTS = 8000;
 export const MAX_CHUNK_CODE_POINTS = 1000;
+export const MAX_RAW_RETENTION_CODE_POINTS = 32_000;
 
 export interface FinalAssistant {
   readonly entryId: string;
@@ -104,41 +105,24 @@ export function selectionToSpeech(assistant: FinalAssistant | undefined): TextSe
   return { kind: "ready", assistant: { entryId: assistant.entryId, text } };
 }
 
-interface Grapheme {
-  readonly text: string;
-  readonly length: number;
-}
-
-function isSentenceEnd(text: string): boolean {
-  return /[.!?。！？][’”"'\]）)]?$/.test(text);
-}
-
-export function chunkSpeechText(text: string, limit = MAX_CHUNK_CODE_POINTS): string[] {
+export function hardCutSpeechText(text: string, limit = MAX_CHUNK_CODE_POINTS): string {
   if (!Number.isInteger(limit) || limit < 1) throw new Error("invalid chunk limit");
-  if (!text) return [];
   const segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
-  const graphemes: Grapheme[] = [];
-  for (const segment of segmenter.segment(text)) graphemes.push({ text: segment.segment, length: Array.from(segment.segment).length });
-  const chunks: string[] = [];
-  let start = 0;
-  while (start < graphemes.length) {
-    let end = start;
-    let codePoints = 0;
-    while (end < graphemes.length && codePoints + graphemes[end]!.length <= limit) codePoints += graphemes[end++]!.length;
-    let cut = end;
-    if (end < graphemes.length) {
-      for (let index = start; index < end; index++) {
-        if (isSentenceEnd(graphemes[index]!.text)) cut = index + 1;
-      }
-      if (cut === end) {
-        for (let index = start; index < end; index++) {
-          if (/^\s+$/u.test(graphemes[index]!.text)) cut = index + 1;
-        }
-      }
-    }
-    if (cut === start) throw new RangeError("A grapheme exceeds the chunk limit.");
-    chunks.push(graphemes.slice(start, cut).map((grapheme) => grapheme.text).join(""));
-    start = cut;
+  let result = "";
+  let whitespaceEnd = 0;
+  for (const segment of segmenter.segment(text)) {
+    const length = Array.from(prepareSpeechText(result + segment.segment)).length;
+    if (length > limit) break;
+    result += segment.segment;
+    if (/^\s+$/u.test(segment.segment)) whitespaceEnd = result.length;
   }
-  return chunks;
+  if (!result && text) {
+    const first = segmenter.segment(text)[Symbol.iterator]().next().value;
+    return first?.segment ?? "";
+  }
+  if (result.length < text.length && whitespaceEnd > 0 && whitespaceEnd < result.length) {
+    const boundary = result.slice(0, whitespaceEnd);
+    if (prepareSpeechText(boundary)) return boundary;
+  }
+  return result;
 }

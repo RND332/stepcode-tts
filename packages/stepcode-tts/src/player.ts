@@ -15,7 +15,7 @@ export interface PlayAudioOptions {
   readonly bytes: Uint8Array;
   readonly config: PlayerConfig;
   readonly signal?: AbortSignal;
-  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly env?: Readonly<Record<string, string | undefined>> | undefined;
   readonly spawnImpl?: SpawnPlayer;
   readonly killGraceMs?: number;
 }
@@ -24,12 +24,13 @@ export interface PlayPcmStreamOptions {
   readonly chunks: AsyncIterable<Uint8Array>;
   readonly config: PlayerConfig;
   readonly signal?: AbortSignal;
-  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly env?: Readonly<Record<string, string | undefined>> | undefined;
   readonly spawnImpl?: SpawnPlayer;
   readonly killGraceMs?: number;
   readonly clock?: Clock;
   readonly progressIntervalMs?: number;
   readonly onProgress?: (progress: PlaybackProgress) => void;
+  readonly onCloseProducer?: () => void;
 }
 
 const productionSpawn: SpawnPlayer = (command, args, options) => {
@@ -37,6 +38,17 @@ const productionSpawn: SpawnPlayer = (command, args, options) => {
   if (!child.stdin) throw new Error("Player stdin is unavailable.");
   return { stdin: child.stdin, kill: (signal) => child.kill(signal), on: child.on.bind(child) };
 };
+
+function terminateChild(child: PlayerChild, graceMs: number, onError: () => void): () => void {
+  const timer = setTimeout(() => {
+    try { child.kill("SIGKILL"); } catch {}
+  }, graceMs);
+  try { child.kill("SIGTERM"); } catch {
+    clearTimeout(timer);
+    onError();
+  }
+  return () => clearTimeout(timer);
+}
 
 function errorCode(error: unknown): unknown {
   return error !== null && typeof error === "object" && "code" in error ? error.code : undefined;
@@ -47,25 +59,21 @@ export function playAudio(options: PlayAudioOptions): Promise<PlayerResult> {
   return new Promise((resolve) => {
     let settled = false;
     let cancelled = false;
-    let killTimer: NodeJS.Timeout | undefined;
+    let stopTermination: (() => void) | undefined;
     const env = { ...(options.env ?? process.env) };
     delete env.STEPFUN_API_KEY;
     delete env.STEP_API_KEY;
     const finish = (result: PlayerResult) => {
       if (settled) return;
       settled = true;
-      if (killTimer) clearTimeout(killTimer);
+      stopTermination?.();
       options.signal?.removeEventListener("abort", abort);
       resolve(result);
-    };
-    const kill = (signal: NodeJS.Signals) => {
-      try { child?.kill(signal); } catch { finish({ kind: "error", code: "player_error" }); }
     };
     const abort = () => {
       if (settled || cancelled) return;
       cancelled = true;
-      kill("SIGTERM");
-      killTimer = setTimeout(() => kill("SIGKILL"), options.killGraceMs ?? 500);
+      stopTermination ??= terminateChild(child, options.killGraceMs ?? 500, () => finish({ kind: "error", code: "player_error" }));
     };
     let child: PlayerChild;
     try {
@@ -96,16 +104,23 @@ export function playPcmStream(options: PlayPcmStreamOptions): Promise<PlayerResu
   return new Promise((resolve, reject) => {
     let settled = false;
     let cancelled = false;
-    let killTimer: NodeJS.Timeout | undefined;
+    let earlyClose = false;
+    let inputComplete = false;
+    let forcedResult: PlayerResult | undefined;
+    let sourceFailure: { readonly error: unknown } | undefined;
+    let stopTermination: (() => void) | undefined;
     let progressTimer: NodeJS.Timeout | undefined;
     let totalBytes = 0;
     let startedAt: number | undefined;
+    let child: PlayerChild;
+    let consuming: Promise<void> | undefined;
+    let producerCloseRequested = false;
     const clock = options.clock ?? { now: () => performance.now() };
     const env = { ...(options.env ?? process.env) };
     delete env.STEPFUN_API_KEY;
     delete env.STEP_API_KEY;
     const cleanup = () => {
-      if (killTimer) clearTimeout(killTimer);
+      stopTermination?.();
       if (progressTimer) clearInterval(progressTimer);
       options.signal?.removeEventListener("abort", abort);
     };
@@ -115,21 +130,40 @@ export function playPcmStream(options: PlayPcmStreamOptions): Promise<PlayerResu
       cleanup();
       resolve(result);
     };
-    const fail = (error: unknown) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      try { child?.kill("SIGTERM"); } catch {}
-      reject(error);
+    const rejectAfterProducer = (error: unknown) => {
+      const rejectNow = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(error);
+      };
+      if (consuming) void consuming.then(rejectNow, rejectNow);
+      else rejectNow();
     };
-    const kill = (signal: NodeJS.Signals) => {
-      try { child?.kill(signal); } catch { finish({ kind: "error", code: "player_error" }); }
+    const terminate = (onError = () => finish({ kind: "error", code: "player_error" })) => {
+      stopTermination ??= terminateChild(child, options.killGraceMs ?? 500, onError);
+    };
+    const closeProducer = () => {
+      if (producerCloseRequested) return;
+      producerCloseRequested = true;
+      try { options.onCloseProducer?.(); } catch {}
+    };
+    const finishAfterProducer = (result: PlayerResult) => {
+      if (consuming) void consuming.then(() => finish(result));
+      else finish(result);
+    };
+    const fail = (error: unknown) => {
+      if (settled || earlyClose || cancelled || sourceFailure) return;
+      sourceFailure = { error };
+      cleanup();
+      closeProducer();
+      terminate(() => rejectAfterProducer(error));
     };
     const abort = () => {
       if (settled || cancelled) return;
       cancelled = true;
-      kill("SIGTERM");
-      killTimer = setTimeout(() => kill("SIGKILL"), options.killGraceMs ?? 500);
+      closeProducer();
+      terminate();
     };
     const progress = (final = false) => {
       const bufferedMs = totalBytes / PCM_BYTES_PER_SECOND * 1000;
@@ -137,7 +171,6 @@ export function playPcmStream(options: PlayPcmStreamOptions): Promise<PlayerResu
       const playedMs = final ? bufferedMs : startedAt === undefined ? 0 : Math.min(Math.max(0, clock.now() - startedAt), bufferedMs);
       options.onProgress?.({ playedMs, bufferedMs });
     };
-    let child: PlayerChild;
     try {
       child = (options.spawnImpl ?? productionSpawn)(options.config.command, options.config.args, {
         shell: false,
@@ -148,23 +181,53 @@ export function playPcmStream(options: PlayPcmStreamOptions): Promise<PlayerResu
       finish({ kind: "error", code: errorCode(error) === "ENOENT" ? "player_missing" : "player_error" });
       return;
     }
-    child.on("error", (error) => finish({ kind: "error", code: errorCode(error) === "ENOENT" ? "player_missing" : "player_error" }));
+    child.on("error", (error) => {
+      if (settled || sourceFailure) return;
+      forcedResult = { kind: "error", code: errorCode(error) === "ENOENT" ? "player_missing" : "player_error" };
+      if (!inputComplete) earlyClose = true;
+      closeProducer();
+      finishAfterProducer(forcedResult);
+    });
     child.on("close", (code) => {
-      if (!settled && !cancelled && code === 0) progress(true);
-      finish(cancelled || options.signal?.aborted
-        ? { kind: "cancelled" }
-        : code === 0 ? { kind: "played" } : { kind: "error", code: "player_exit" });
+      if (sourceFailure) {
+        stopTermination?.();
+        rejectAfterProducer(sourceFailure.error);
+        return;
+      }
+      if (settled) {
+        stopTermination?.();
+        return;
+      }
+      if (cancelled || options.signal?.aborted) {
+        finish({ kind: "cancelled" });
+        return;
+      }
+      if (forcedResult) {
+        finishAfterProducer(forcedResult);
+        return;
+      }
+      if (!inputComplete) {
+        earlyClose = true;
+        closeProducer();
+        finishAfterProducer({ kind: "error", code: "player_exit" });
+        return;
+      }
+      if (code === 0) progress(true);
+      finish(code === 0 ? { kind: "played" } : { kind: "error", code: "player_exit" });
     });
     child.stdin.on("error", (error) => {
-      if (errorCode(error) !== "EPIPE") finish({ kind: "error", code: "player_error" });
+      if (errorCode(error) !== "EPIPE") fail(error);
     });
     options.signal?.addEventListener("abort", abort, { once: true });
     if (options.signal?.aborted) abort();
     progressTimer = setInterval(() => progress(), options.progressIntervalMs ?? 50);
-    void (async () => {
+    consuming = (async () => {
+      const iterator = options.chunks[Symbol.asyncIterator]();
       try {
-        for await (const chunk of options.chunks) {
-          if (settled || cancelled) return;
+        while (!settled && !cancelled && !earlyClose) {
+          const next = await iterator.next();
+          if (next.done === true) break;
+          const chunk = next.value;
           totalBytes += chunk.byteLength;
           await new Promise<void>((resolveWrite, rejectWrite) => {
             let writeSettled = false;
@@ -181,10 +244,16 @@ export function playPcmStream(options: PlayPcmStreamOptions): Promise<PlayerResu
           });
           progress();
         }
-        if (!settled && !cancelled) child.stdin.end();
+        if (!settled && !cancelled && !earlyClose) {
+          inputComplete = true;
+          child.stdin.end();
+        }
       } catch (error) {
         fail(error);
+      } finally {
+        if (earlyClose || cancelled) await iterator.return?.().catch(() => undefined);
       }
     })();
+    if (earlyClose) finishAfterProducer(forcedResult ?? { kind: "error", code: "player_exit" });
   });
 }

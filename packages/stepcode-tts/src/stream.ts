@@ -1,4 +1,4 @@
-import { MAX_CHUNK_CODE_POINTS, prepareSpeechText } from "./text.ts";
+import { hardCutSpeechText, MAX_CHUNK_CODE_POINTS, MAX_RAW_RETENTION_CODE_POINTS, MAX_SPEECH_CODE_POINTS, prepareSpeechText } from "./text.ts";
 import type { BranchMark, PhraseDraft } from "./types.ts";
 
 const SKIPTTS_OPEN = "<skiptts>";
@@ -9,8 +9,14 @@ export type StreamReconciliation = "matched" | "suffix_appended" | "mismatch" | 
 export interface AssistantStream {
   readonly id: number;
   readonly transcript: string;
+  readonly rawCodePointLength: number;
+  readonly rawPrefix: string;
+  readonly rawLimitExceeded: boolean;
+  readonly transcriptLimitExceeded: boolean;
   push(event: unknown): readonly PhraseDraft[];
   flush(): readonly PhraseDraft[];
+  flushIdle(): readonly PhraseDraft[];
+  matchesFinal(message: unknown): boolean;
   finish(finalMessage: unknown): { readonly phrases: readonly PhraseDraft[]; readonly reconciliation: StreamReconciliation };
 }
 
@@ -171,18 +177,12 @@ function sentenceCut(text: string): number {
   return 0;
 }
 
-function hardCut(text: string): number {
-  const segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+function idleCut(text: string): number {
   let cut = 0;
-  let end = 0;
-  let first = 0;
-  for (const segment of segmenter.segment(text)) {
-    if (end === 0) first = segment.segment.length;
-    end += segment.segment.length;
-    if (normalizedCodePointLength(text.slice(0, end)) <= MAX_CHUNK_CODE_POINTS) cut = end;
-    else break;
+  for (let index = 0; index < text.length; index++) {
+    if (/\s/u.test(text.charAt(index))) cut = index + 1;
   }
-  return cut || first;
+  return cut;
 }
 
 function finalText(message: unknown): string | undefined {
@@ -198,6 +198,10 @@ function finalText(message: unknown): string | undefined {
 export function createAssistantStream(input: { readonly id: number; readonly generation: number; readonly branchMark: BranchMark }): AssistantStream {
   const blocks = new Map<number, TextBlock>();
   let transcript = "";
+  let transcriptCodePointLength = 0;
+  let transcriptLimitExceeded = false;
+  let rawCodePointLength = 0;
+  let rawPrefix = "";
   let hasDeltas = false;
   let emittedCount = 0;
   let finished = false;
@@ -218,8 +222,14 @@ export function createAssistantStream(input: { readonly id: number; readonly gen
       return;
     }
     const separate = transcript.length > 0 && (!block.emitted || block.spaceBefore || /^\s/u.test(raw));
+    const addition = `${separate ? " " : ""}${text}`;
+    if (transcriptCodePointLength + Array.from(addition).length > MAX_SPEECH_CODE_POINTS) {
+      transcriptLimitExceeded = true;
+      return;
+    }
     const transcriptStart = transcript.length + (separate ? 1 : 0);
-    transcript += `${separate ? " " : ""}${text}`;
+    transcript += addition;
+    transcriptCodePointLength += Array.from(addition).length;
     output.push({ text, transcriptStart, transcriptEnd: transcriptStart + text.length });
     block.spaceBefore = /\s$/u.test(raw);
     block.emitted = true;
@@ -236,7 +246,7 @@ export function createAssistantStream(input: { readonly id: number; readonly gen
         continue;
       }
       if (normalizedCodePointLength(block.pending) > MAX_CHUNK_CODE_POINTS) {
-        const cut = hardCut(block.pending);
+        const cut = hardCutSpeechText(block.pending).length;
         const raw = block.pending.slice(0, cut);
         block.pending = block.pending.slice(cut);
         emit(block, raw, output);
@@ -247,7 +257,20 @@ export function createAssistantStream(input: { readonly id: number; readonly gen
   };
 
   const feed = (block: TextBlock, text: string, output: PhraseDraft[]): void => {
-    block.raw += text;
+    let count = 0;
+    let retainedCount = 0;
+    let retained = "";
+    const remaining = Math.max(0, MAX_RAW_RETENTION_CODE_POINTS - rawCodePointLength);
+    for (const character of text) {
+      count++;
+      if (retainedCount < remaining) {
+        retained += character;
+        retainedCount++;
+      }
+    }
+    rawCodePointLength += count;
+    rawPrefix += retained;
+    if (retained) block.raw += retained;
     block.pending += filterSkipTts(block, filterCode(block, text));
     drain(block, output);
   };
@@ -263,6 +286,14 @@ export function createAssistantStream(input: { readonly id: number; readonly gen
     for (const block of blocks.values()) flushBlock(block, output);
   };
 
+  const flushBlockIdle = (block: TextBlock, output: PhraseDraft[]): void => {
+    const cut = idleCut(block.pending);
+    if (cut === 0) return;
+    const raw = block.pending.slice(0, cut);
+    block.pending = block.pending.slice(cut);
+    emit(block, raw, output);
+  };
+
   const markBlockBoundary = (): void => {
     for (const block of blocks.values()) if (block.emitted) block.spaceBefore = true;
   };
@@ -271,6 +302,8 @@ export function createAssistantStream(input: { readonly id: number; readonly gen
 
   const replaceWith = (text: string, output: PhraseDraft[]): void => {
     blocks.clear();
+    rawCodePointLength = 0;
+    rawPrefix = "";
     const block = createBlock();
     blocks.set(0, block);
     feed(block, text, output);
@@ -280,6 +313,10 @@ export function createAssistantStream(input: { readonly id: number; readonly gen
   const stream: AssistantStream = {
     id: input.id,
     get transcript() { return transcript; },
+    get rawCodePointLength() { return rawCodePointLength; },
+    get rawPrefix() { return rawPrefix; },
+    get rawLimitExceeded() { return rawCodePointLength > MAX_RAW_RETENTION_CODE_POINTS; },
+    get transcriptLimitExceeded() { return transcriptLimitExceeded; },
     push(event) {
       if (finished || !isRecord(event) || !isRecord(event.assistantMessageEvent)) return [];
       if (event.type !== undefined && event.type !== "message_update") return [];
@@ -306,6 +343,19 @@ export function createAssistantStream(input: { readonly id: number; readonly gen
       flushAll(output);
       return output;
     },
+    flushIdle() {
+      if (finished) return [];
+      const output: PhraseDraft[] = [];
+      for (const block of blocks.values()) flushBlockIdle(block, output);
+      return output;
+    },
+    matchesFinal(message) {
+      const authoritative = finalText(message);
+      if (authoritative === undefined) return false;
+      const normalized = prepareSpeechText(authoritative);
+      if (!normalized || !transcript) return false;
+      return normalized === transcript || normalized.startsWith(transcript) || transcript.startsWith(normalized);
+    },
     finish(finalMessage) {
       if (finalResult) return finalResult;
       finished = true;
@@ -318,10 +368,10 @@ export function createAssistantStream(input: { readonly id: number; readonly gen
       }
 
       const streamed = streamedRaw();
-      if (authoritative === streamed) {
+      if (!stream.rawLimitExceeded && authoritative === streamed) {
         flushAll(output);
         finalResult = { phrases: output, reconciliation: "matched" };
-      } else if (authoritative?.startsWith(streamed)) {
+      } else if (!stream.rawLimitExceeded && authoritative?.startsWith(streamed)) {
         const suffix = authoritative.slice(streamed.length);
         const lastBlock = Array.from(blocks.values()).at(-1) ?? blockFor(0);
         feed(lastBlock, suffix, output);

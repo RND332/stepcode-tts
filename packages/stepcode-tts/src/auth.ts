@@ -15,7 +15,7 @@ export interface ProviderAuthContext {
     getProviderAuth?(id: string): unknown | Promise<unknown>;
     getApiKeyForProvider?(id: string): unknown | Promise<unknown>;
     getProvider?(id: string): unknown | Promise<unknown>;
-  };
+  } | undefined;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

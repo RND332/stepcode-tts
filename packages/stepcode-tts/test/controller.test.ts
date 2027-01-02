@@ -16,7 +16,7 @@ afterEach(async () => {
   while (cleanups.length) await cleanups.pop()?.();
 });
 
-function startEvent(message = assistant("")) { return { message }; }
+function startEvent(message: unknown = assistant("")) { return { message }; }
 function textDelta(delta: string, contentIndex = 0) { return { assistantMessageEvent: { type: "text_delta", contentIndex, delta } }; }
 function updateEvent(type: string, delta: string, contentIndex = 0) { return { assistantMessageEvent: { type, contentIndex, delta } }; }
 function endEvent(message: unknown) { return { message }; }
@@ -89,6 +89,149 @@ test("playback progress emits partial-word highlight offsets", async (t) => {
   assert.equal(f.views.at(-1)?.spokenEnd, f.views.at(-1)?.text.length);
 });
 
+test("idle flush speaks completed words but explicit boundaries flush the tail", async (t) => {
+  const f = await fixture();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  f.controller.messageUpdate(textDelta("Hello world"), f.host.ctx);
+  t.mock.timers.tick(250);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(f.requests.map((request) => request.text), ["Hello"]);
+  f.controller.messageUpdate(updateEvent("text_end", ""), f.host.ctx);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(f.requests.map((request) => request.text), ["Hello", "world"]);
+});
+
+test("progress at duration does not complete highlighting after a player failure", async () => {
+  const f = await fixture({ ports: {
+    synthesizeStream: async function* () { yield new Uint8Array(48_000); },
+    playPcmStream: async ({ chunks, onProgress }) => {
+      for await (const _chunk of chunks) void _chunk;
+      onProgress?.({ playedMs: 1000, bufferedMs: 1000 });
+      return { kind: "error", code: "player_exit" };
+    },
+  } });
+  f.controller.messageUpdate(textDelta("Hello world. "), f.host.ctx);
+  await waitFor(() => f.notices.length === 1, "failed player notification");
+  const view = f.views.at(-1);
+  assert.ok(view);
+  assert.equal(view.text, "Hello world.");
+  assert.ok(view.spokenEnd < view.text.length);
+});
+
+test("a failed phrase stops the rest of that message but later messages still play", async () => {
+  let calls = 0;
+  const requests: string[] = [];
+  const f = await fixture({ ports: {
+    synthesizeStream: async function* (request) {
+      calls++;
+      requests.push(request.text);
+      if (calls === 1) throw new SpeechError("upstream_error");
+      yield new Uint8Array([1, 2]);
+    },
+  } });
+  f.controller.messageUpdate(textDelta("First sentence. Second sentence. "), f.host.ctx);
+  await waitFor(() => f.notices.length === 1, "failed phrase notification");
+  f.controller.messageEnd(endEvent(assistant("First sentence. Second sentence.")), f.host.ctx);
+  f.controller.messageStart(startEvent(), f.host.ctx);
+  f.controller.messageUpdate(textDelta("Third sentence. "), f.host.ctx);
+  await waitFor(() => f.played.length === 1, "later message playback");
+  assert.equal(calls, 2);
+  assert.deepEqual(requests, ["First sentence.", "Third sentence."]);
+  const failed = f.views.find((view) => view.text === "First sentence. Second sentence.");
+  assert.equal(failed?.spokenEnd, 0);
+  assert.equal(f.views.at(-1)?.spokenEnd, f.views.at(-1)?.text.length);
+});
+
+test("enabling mid-run starts with the next run", async (t) => {
+  const f = await fixture({ enabled: false });
+  t.after(() => f.controller.shutdown());
+  f.controller.startRun(f.host.ctx);
+  f.controller.messageStart(startEvent(), f.host.ctx);
+  f.controller.messageUpdate(textDelta("First sentence. "), f.host.ctx);
+  await f.controller.setEnabled(true);
+  f.controller.messageUpdate(textDelta("Second sentence. "), f.host.ctx);
+  f.controller.messageEnd(endEvent(assistant("First sentence. Second sentence.")), f.host.ctx);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(f.requests.length, 0);
+
+  f.controller.startRun(f.host.ctx);
+  f.controller.messageStart(startEvent(), f.host.ctx);
+  f.controller.messageUpdate(textDelta("Next run. "), f.host.ctx);
+  await waitFor(() => f.played.length === 1, "next run playback");
+  assert.deepEqual(f.requests.map((request) => request.text), ["Next run."]);
+});
+
+test("disable and re-enable mid-run still waits for the next run", async (t) => {
+  const f = await fixture();
+  t.after(() => f.controller.shutdown());
+  f.controller.startRun(f.host.ctx);
+  await f.controller.setEnabled(false);
+  await f.controller.setEnabled(true);
+  f.controller.messageStart(startEvent(), f.host.ctx);
+  f.controller.messageUpdate(textDelta("Silent current run. "), f.host.ctx);
+  f.controller.messageEnd(endEvent(assistant("Silent current run.")), f.host.ctx);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(f.requests.length, 0);
+
+  f.controller.startRun(f.host.ctx);
+  f.controller.messageStart(startEvent(), f.host.ctx);
+  f.controller.messageUpdate(textDelta("Next run. "), f.host.ctx);
+  await waitFor(() => f.played.length === 1, "next run after re-enable");
+  assert.deepEqual(f.requests.map((request) => request.text), ["Next run."]);
+});
+
+test("transcript views keep stable message identity and add persisted entry identity", async (t) => {
+  const f = await fixture();
+  t.after(() => f.controller.shutdown());
+  const message = assistant("Hello.", { timestamp: 123, responseId: "response-123" });
+  f.controller.messageStart({ message }, f.host.ctx);
+  f.controller.messageUpdate(textDelta("Hello. "), f.host.ctx);
+  await waitFor(() => f.played.length === 1, "identified playback");
+  assert.ok(f.views.every((view) => view.messageId === "response-123"));
+  f.host.persist(message, "entry-123");
+  f.controller.messageEnd({ message }, f.host.ctx);
+  await waitFor(() => f.views.at(-1)?.entryId === "entry-123", "persisted entry identity");
+  assert.equal(f.views.at(-1)?.messageId, "response-123");
+});
+
+test("transcript views keep stable stream identity when persistence adds entry identity", async (t) => {
+  const f = await fixture();
+  t.after(() => f.controller.shutdown());
+  const message = assistant("Hello.");
+  f.controller.messageStart(startEvent(message), f.host.ctx);
+  f.controller.messageUpdate(textDelta("Hello. "), f.host.ctx);
+  const initial = f.views.at(-1);
+  assert.ok(initial);
+  assert.equal(initial.text, "Hello.");
+  assert.equal(initial.entryId, undefined);
+  assert.equal(initial.messageId, undefined);
+  assert.equal(typeof initial.streamId, "number");
+  assert.ok(f.views.every((view) => view.streamId === initial.streamId));
+
+  f.host.persist(message, "entry-123");
+  f.controller.messageEnd(endEvent(message), f.host.ctx);
+  await waitFor(() => f.views.at(-1)?.entryId === "entry-123", "persisted entry identity");
+  const promoted = f.views.at(-1);
+  assert.ok(promoted);
+  assert.equal(promoted.streamId, initial.streamId);
+  assert.equal(promoted.messageId, undefined);
+});
+
+test("a duplicate final promotes identity after persistence without replaying", async (t) => {
+  const f = await fixture();
+  t.after(() => f.controller.shutdown());
+  const message = assistant("Hello.", { timestamp: 123 });
+  f.controller.messageStart(startEvent(message), f.host.ctx);
+  f.controller.messageUpdate(textDelta("Hello. "), f.host.ctx);
+  f.controller.messageEnd(endEvent(message), f.host.ctx);
+  await waitFor(() => f.played.length === 1, "first final playback");
+  assert.equal(f.views.at(-1)?.entryId, undefined);
+  f.host.persist(message, "entry-late");
+  f.controller.messageEnd(endEvent(message), f.host.ctx);
+  await waitFor(() => f.views.at(-1)?.entryId === "entry-late", "late identity promotion");
+  assert.equal(f.requests.length, 1);
+});
+
 test("streaming timing never completes a phrase before synthesis finishes", async (t) => {
   const observed: TranscriptView[] = [];
   const f = await fixture({ ports: {
@@ -120,6 +263,111 @@ test("non-streaming message_end fallback speaks final text once", async (t) => {
   f.controller.messageEnd(endEvent(assistant("Fallback sentence.")), f.host.ctx);
   await waitFor(() => f.played.length === 1, "fallback playback");
   assert.deepEqual(f.requests.map((request) => request.text), ["Fallback sentence."]);
+});
+
+test("duplicate final events dedupe by persisted entryId and prefer responseId identity", async () => {
+  const f = await fixture();
+  const message = assistant("Speak once.", { timestamp: 123, responseId: "response-123" });
+  f.host.persist(message, "entry-123");
+  f.controller.messageEnd(endEvent(message), f.host.ctx);
+  await waitFor(() => f.played.length === 1, "identified final playback");
+  f.controller.messageEnd(endEvent({ ...message }), f.host.ctx);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.views.at(-1)?.messageId, "response-123");
+  assert.equal(f.views.at(-1)?.entryId, "entry-123");
+});
+
+test("duplicate final events dedupe by responseId without a persisted entry", async () => {
+  const f = await fixture();
+  const message = assistant("Speak once.", { timestamp: 123, responseId: "response-123" });
+  f.controller.messageEnd(endEvent(message), f.host.ctx);
+  await waitFor(() => f.played.length === 1, "response identity playback");
+  f.controller.messageEnd(endEvent({ ...message }), f.host.ctx);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(f.requests.length, 1);
+});
+
+test("duplicate final events without stable ids dedupe by object identity until generation reset", async () => {
+  const f = await fixture();
+  const message = assistant("Speak once.");
+  f.controller.messageEnd(endEvent(message), f.host.ctx);
+  await waitFor(() => f.played.length === 1, "object identity playback");
+  f.controller.messageEnd(endEvent(message), f.host.ctx);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(f.requests.length, 1);
+  await f.controller.startSession(f.host.ctx);
+  f.controller.messageEnd(endEvent(message), f.host.ctx);
+  await waitFor(() => f.played.length === 2, "new generation playback");
+  assert.equal(f.requests.length, 2);
+});
+
+test("equal timestamps without stable ids do not dedupe distinct final messages", async () => {
+  const f = await fixture();
+  f.controller.messageEnd(endEvent(assistant("First message.", { timestamp: 123 })), f.host.ctx);
+  f.controller.messageEnd(endEvent(assistant("Second message.", { timestamp: 123 })), f.host.ctx);
+  await waitFor(() => f.played.length === 2, "distinct timestamp-equal playback");
+  assert.deepEqual(f.requests.map((request) => request.text), ["First message.", "Second message."]);
+});
+
+test("timestamp-only identity does not merge a distinct message into a persisted entry", async (t) => {
+  const f = await fixture();
+  t.after(() => f.controller.shutdown());
+  const first = assistant("First persisted message.", { timestamp: 123 });
+  f.host.persist(first, "entry-first");
+  f.controller.messageEnd(endEvent(first), f.host.ctx);
+  await waitFor(() => f.played.length === 1, "first persisted playback");
+  const second = assistant("Second distinct message.", { timestamp: 123 });
+  f.controller.messageEnd(endEvent(second), f.host.ctx);
+  await waitFor(() => f.played.length === 2, "second distinct playback");
+  assert.deepEqual(f.requests.map((request) => request.text), ["First persisted message.", "Second distinct message."]);
+});
+
+test("equal timestamps without responseIds do not share transcript message identity", async (t) => {
+  const f = await fixture();
+  t.after(() => f.controller.shutdown());
+  f.controller.messageEnd(endEvent(assistant("First message.", { timestamp: 123 })), f.host.ctx);
+  await waitFor(() => f.views.at(-1)?.text === "First message.", "first timestamp-equal transcript");
+  const first = f.views.at(-1);
+  assert.ok(first);
+  f.controller.messageEnd(endEvent(assistant("Second message.", { timestamp: 123 })), f.host.ctx);
+  await waitFor(() => f.views.at(-1)?.text === "Second message.", "second timestamp-equal transcript");
+  const second = f.views.at(-1);
+  assert.ok(second);
+  assert.equal(first.messageId, undefined);
+  assert.equal(second.messageId, undefined);
+});
+
+test("timestamp alone does not dedupe cloned messages without stable identity", async () => {
+  const f = await fixture();
+  const message = assistant("Speak once.", { timestamp: 123 });
+  f.host.persist(message, "entry-123");
+  f.controller.messageEnd(endEvent({ ...message }), f.host.ctx);
+  await waitFor(() => f.played.length === 1, "persisted timestamp playback");
+  f.controller.messageEnd(endEvent({ ...message }), f.host.ctx);
+  await waitFor(() => f.played.length === 2, "second ambiguous timestamp playback");
+  assert.equal(f.requests.length, 2);
+  assert.equal(f.views.at(-1)?.entryId, undefined);
+});
+
+test("persisted equal timestamps resolve distinct message entries by object identity", async (t) => {
+  const f = await fixture();
+  t.after(() => f.controller.shutdown());
+  const first = assistant("First persisted message.", { timestamp: 123 });
+  const second = assistant("Second persisted message.", { timestamp: 123 });
+  f.controller.messageStart(startEvent(first), f.host.ctx);
+  f.host.persist(first, "entry-first");
+  f.host.persist(second, "entry-second");
+  f.controller.messageUpdate(textDelta("First persisted message. "), f.host.ctx);
+  await waitFor(() => f.played.length === 1, "first persisted playback");
+  f.controller.messageEnd(endEvent(first), f.host.ctx);
+  f.controller.messageStart(startEvent(second), f.host.ctx);
+  f.controller.messageUpdate(textDelta("Second persisted message"), f.host.ctx);
+  f.controller.messageEnd(endEvent(second), f.host.ctx);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(f.requests.map((request) => request.text), ["First persisted message.", "Second persisted message."]);
+  assert.equal(f.views.some((view) => view.entryId === "entry-first"), true);
+  assert.equal(f.views.at(-1)?.entryId, "entry-second");
 });
 
 test("thinking, tool calls, user messages, and mixed blocks are not spoken", async (t) => {
@@ -177,6 +425,128 @@ test("stop aborts active synthesis and clears queued phrases", async (t) => {
   assert.equal(f.views.at(-1)?.state, "stopped");
 });
 
+test("stop prevents a late final message from replaying canceled speech", async (t) => {
+  const response = deferred<void>();
+  let calls = 0;
+  const requests: string[] = [];
+  const f = await fixture({ ports: {
+    synthesizeStream: async function* (request) {
+      calls++;
+      requests.push(request.text);
+      await response.promise;
+      yield new Uint8Array([1, 2]);
+    },
+  } });
+  t.after(() => f.controller.shutdown());
+  f.controller.messageStart(startEvent(), f.host.ctx);
+  f.controller.messageUpdate(textDelta("First sentence. Second sentence. "), f.host.ctx);
+  await waitFor(() => calls === 1, "active synthesis");
+  assert.deepEqual(f.controller.stop(), { stopped: 1, cleared: 1 });
+  response.resolve();
+  await waitFor(() => f.statuses.at(-1)?.activity.kind === "idle", "stopped playback");
+  f.controller.messageEnd(endEvent(assistant("First sentence. Second sentence.")), f.host.ctx);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(calls, 1);
+  assert.deepEqual(requests, ["First sentence."]);
+  f.controller.messageStart(startEvent(), f.host.ctx);
+  f.controller.messageUpdate(textDelta("Next message. "), f.host.ctx);
+  await waitFor(() => f.played.length === 1, "later message after stop");
+  assert.deepEqual(requests, ["First sentence.", "Next message."]);
+});
+
+test("late final for a stopped message cannot bind to a newer stream", async (t) => {
+  const response = deferred<void>();
+  const requests: string[] = [];
+  let calls = 0;
+  const f = await fixture({ ports: {
+    synthesizeStream: async function* (request) {
+      calls++;
+      requests.push(request.text);
+      if (calls === 1) await response.promise;
+      yield new Uint8Array([1, 2]);
+    },
+  } });
+  t.after(() => f.controller.shutdown());
+  f.controller.messageUpdate(textDelta("Canceled sentence. "), f.host.ctx);
+  await waitFor(() => calls === 1, "canceled synthesis");
+  f.controller.stop();
+  response.resolve();
+  await waitFor(() => f.statuses.at(-1)?.activity.kind === "idle", "stopped playback");
+  f.controller.messageStart(startEvent(assistant("New final.")), f.host.ctx);
+  f.controller.messageEnd(endEvent(assistant("Canceled sentence.")), f.host.ctx);
+  f.controller.messageEnd(endEvent(assistant("New final.")), f.host.ctx);
+  await waitFor(() => requests.includes("New final."), "new final playback");
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(requests, ["Canceled sentence.", "New final."]);
+});
+
+test("late final for a stopped message with no streamed text cannot bind to a newer stream", async (t) => {
+  const f = await fixture();
+  t.after(() => f.controller.shutdown());
+  f.controller.messageStart(startEvent(), f.host.ctx);
+  assert.deepEqual(f.controller.stop(), { stopped: 0, cleared: 1 });
+  f.controller.messageStart(startEvent(assistant("New final.")), f.host.ctx);
+  f.controller.messageEnd(endEvent(assistant("Canceled final.")), f.host.ctx);
+  f.controller.messageEnd(endEvent(assistant("New final.")), f.host.ctx);
+  await waitFor(() => f.requests.some((request) => request.text === "New final."), "new final playback");
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(f.requests.map((request) => request.text), ["New final."]);
+});
+
+test("stop before the idle flush cancels pending speech", async (t) => {
+  const f = await fixture();
+  t.after(() => f.controller.shutdown());
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  f.controller.messageUpdate(textDelta("Hello world"), f.host.ctx);
+  assert.deepEqual(f.controller.stop(), { stopped: 0, cleared: 1 });
+  t.mock.timers.tick(250);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(f.requests.length, 0);
+});
+
+test("aborted settled cancels active and queued speech", async (t) => {
+  const response = deferred<void>();
+  let calls = 0;
+  const requests: string[] = [];
+  const f = await fixture({ ports: {
+    synthesizeStream: async function* (request) {
+      calls++;
+      requests.push(request.text);
+      await response.promise;
+      yield new Uint8Array([1, 2]);
+    },
+  } });
+  t.after(() => f.controller.shutdown());
+  f.controller.messageUpdate(textDelta("First sentence. Second sentence. "), f.host.ctx);
+  await waitFor(() => calls === 1, "active synthesis");
+  f.controller.settled({ aborted: true }, f.host.ctx);
+  response.resolve();
+  await waitFor(() => f.statuses.at(-1)?.activity.kind === "idle", "aborted playback");
+  assert.equal(calls, 1);
+  assert.deepEqual(requests, ["First sentence."]);
+  assert.deepEqual(f.statuses.at(-1)?.lastOutcome, { kind: "cancelled", reason: "aborted" });
+});
+
+test("failed settled cancels active and queued speech", async (t) => {
+  const response = deferred<void>();
+  let calls = 0;
+  const f = await fixture({ ports: {
+    synthesizeStream: async function* () {
+      calls++;
+      await response.promise;
+      yield new Uint8Array([1, 2]);
+    },
+  } });
+  t.after(() => f.controller.shutdown());
+  f.controller.messageUpdate(textDelta("First sentence. Second sentence. "), f.host.ctx);
+  await waitFor(() => calls === 1, "active synthesis");
+  f.controller.settled({ failure: new Error("run failed") }, f.host.ctx);
+  response.resolve();
+  await waitFor(() => f.statuses.at(-1)?.activity.kind === "idle", "failed playback");
+  assert.equal(calls, 1);
+  assert.deepEqual(f.statuses.at(-1)?.lastOutcome, { kind: "cancelled", reason: "failed" });
+});
+
 test("branch changes cancel active speech and prevent playback", async (t) => {
   const response = deferred<void>();
   let calls = 0;
@@ -198,23 +568,6 @@ test("branch changes cancel active speech and prevent playback", async (t) => {
   assert.equal(f.played.length, 0);
 });
 
-test("a failed phrase does not discard later queued phrases", async (t) => {
-  let calls = 0;
-  const f = await fixture({ ports: {
-    synthesizeStream: async function* () {
-      calls++;
-      if (calls === 1) throw new SpeechError("upstream_error");
-      yield new Uint8Array([1, 2]);
-    },
-  } });
-  t.after(() => f.controller.shutdown());
-  f.controller.messageStart(startEvent(), f.host.ctx);
-  f.controller.messageUpdate(textDelta("First sentence. Second sentence."), f.host.ctx);
-  await waitFor(() => f.played.length === 1, "second phrase playback");
-  assert.equal(calls, 2);
-  assert.equal(f.notices.includes(failureMessage("upstream_failure")), true);
-});
-
 test("replies over the speech limit keep the eligible prefix and skip the tail", async (t) => {
   const f = await fixture();
   t.after(() => f.controller.shutdown());
@@ -225,6 +578,59 @@ test("replies over the speech limit keep the eligible prefix and skip the tail",
   assert.equal(f.requests.length, 8);
   assert.ok(f.requests.every((request) => Array.from(request.text).length <= 1000));
   assert.equal(f.notices.includes(MESSAGES.replyTooLong), true);
+});
+
+test("speech limit does not speak a trailing partial word", async () => {
+  const f = await fixture();
+  f.controller.messageUpdate(textDelta(`${"word ".repeat(1599)}partial discarded`), f.host.ctx);
+  f.controller.messageEnd(endEvent(assistant(`${"word ".repeat(1599)}partial discarded`)), f.host.ctx);
+  await waitFor(() => f.played.length >= 8, "limited prefix playback");
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(f.requests.length, 8);
+  assert.equal(f.requests.at(-1)?.text.endsWith("word"), true);
+  assert.equal(f.requests.some((request) => request.text.includes("parti")), false);
+  assert.equal(f.notices.includes(MESSAGES.replyTooLong), true);
+});
+
+test("skipped raw content does not consume the speech limit", async (t) => {
+  const f = await fixture();
+  t.after(() => f.controller.shutdown());
+  f.controller.messageUpdate(textDelta(`<skiptts>${"x".repeat(8001)}</skiptts>`), f.host.ctx);
+  f.controller.messageUpdate(textDelta("Hello. "), f.host.ctx);
+  await waitFor(() => f.played.length === 1, "visible speech after skipped content");
+  assert.deepEqual(f.requests.map((request) => request.text), ["Hello."]);
+  assert.equal(f.notices.includes(MESSAGES.replyTooLong), false);
+});
+
+test("raw retention limits do not suppress later visible speech", async (t) => {
+  const f = await fixture();
+  t.after(() => f.controller.shutdown());
+  f.controller.messageUpdate(textDelta(`<skiptts>${"x".repeat(32001)}</skiptts>`), f.host.ctx);
+  f.controller.messageUpdate(textDelta("Hello. "), f.host.ctx);
+  await waitFor(() => f.played.length === 1, "visible speech after raw retention limit");
+  assert.deepEqual(f.requests.map((request) => request.text), ["Hello."]);
+  assert.equal(f.notices.includes(MESSAGES.replyTooLong), false);
+});
+
+test("a duplicate end for a limited message does not finalize the next stream", async (t) => {
+  const f = await fixture();
+  t.after(() => f.controller.shutdown());
+  const limitedText = "word ".repeat(2000);
+  const limited = assistant(limitedText, { timestamp: 1, responseId: "response-limited" });
+  const next = assistant("B first. B second.", { timestamp: 2, responseId: "response-next" });
+  f.controller.messageStart(startEvent(limited), f.host.ctx);
+  f.controller.messageUpdate(textDelta(limitedText), f.host.ctx);
+  f.controller.messageEnd(endEvent(limited), f.host.ctx);
+  await waitFor(() => f.played.length === 8, "limited message playback");
+  f.controller.messageStart(startEvent(next), f.host.ctx);
+  f.controller.messageUpdate(textDelta("B first. B second"), f.host.ctx);
+  await waitFor(() => f.requests.length === 9, "next stream first phrase");
+  f.controller.messageEnd(endEvent(limited), f.host.ctx);
+  f.controller.messageEnd(endEvent(limited), f.host.ctx);
+  f.controller.messageEnd(endEvent(next), f.host.ctx);
+  await waitFor(() => f.played.length === 10, "next stream final playback");
+  assert.deepEqual(f.requests.slice(8).map((request) => request.text), ["B first.", "B second."]);
+  assert.equal(f.notices.filter((notice) => notice === MESSAGES.replyTooLong).length, 1);
 });
 
 test("status reports fixed auth state and runtime messages never contain private data", async (t) => {
@@ -267,6 +673,17 @@ test("malformed settings block eligibility but remain inspectable", async () => 
   assert.equal(status.enabled, false);
   assert.deepEqual(await f.controller.setEnabled(true), { ok: false, code: "settings_malformed" });
   assert.equal(await readFile(f.settings.filePath, "utf8"), '{"enabled":"yes"}');
+});
+
+test("preview preserves pending auto-speech", async (t) => {
+  const f = await fixture();
+  t.after(() => f.controller.shutdown());
+  f.controller.messageUpdate(textDelta("Auto "), f.host.ctx);
+  assert.deepEqual(f.controller.test("Preview.", f.host.ctx), { ok: true, value: { started: true } });
+  await waitFor(() => f.played.length === 1, "preview playback");
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  await waitFor(() => f.played.length === 2, "pending auto-speech playback");
+  assert.deepEqual(f.requests.map((request) => request.text), ["Preview.", "Auto"]);
 });
 
 test("idle stop preserves the completed outcome and transcript highlights", async () => {
@@ -326,6 +743,41 @@ test("disable saves before stopping active speech", async () => {
   }
 });
 
+test("a normal branch append does not prevent disable from stopping active speech", async () => {
+  const response = deferred<void>();
+  const saveStarted = deferred<void>();
+  const save = deferred<void>();
+  let requests = 0;
+  const base = await fixture({ ports: {
+    synthesizeStream: async function* () { requests++; await response.promise; yield new Uint8Array([1]); },
+  } });
+  const controller = createController({
+    ...base.ports,
+    settings: {
+      ...base.settings,
+      setEnabled: async (enabled) => { saveStarted.resolve(); await save.promise; return base.settings.setEnabled(enabled); },
+    },
+  });
+  cleanups.push(() => controller.shutdown());
+  await controller.startSession(base.host.ctx);
+  try {
+    controller.test("Active preview.", base.host.ctx);
+    await waitFor(() => requests === 1, "active preview");
+    const pending = controller.setEnabled(false);
+    await saveStarted.promise;
+    base.host.append({ id: "normal-branch-append", type: "custom" });
+    save.resolve();
+    assert.deepEqual(await pending, { ok: true, value: { enabled: false, changed: true, stopped: 1, cleared: 0 } });
+    assert.deepEqual(base.statuses.at(-1)?.lastOutcome, { kind: "cancelled", reason: "disabled" });
+    response.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(base.played.length, 0);
+  } finally {
+    save.resolve();
+    response.resolve();
+  }
+});
+
 test("disable while already off still reports stopped preview speech", async () => {
   const response = deferred<void>();
   let requests = 0;
@@ -365,6 +817,83 @@ test("failed disable leaves active speech and the enabled snapshot unchanged", a
   } finally {
     response.resolve();
   }
+});
+
+test("a stale disable cannot stop speech from a new generation", async () => {
+  const response = deferred<void>();
+  const saveStarted = deferred<void>();
+  const save = deferred<void>();
+  let requests = 0;
+  const base = await fixture({ ports: {
+    synthesizeStream: async function* () { requests++; await response.promise; yield new Uint8Array([1]); },
+  } });
+  const controller = createController({
+    ...base.ports,
+    settings: {
+      ...base.settings,
+      setEnabled: async (enabled) => { saveStarted.resolve(); await save.promise; return base.settings.setEnabled(enabled); },
+    },
+  });
+  cleanups.push(() => controller.shutdown());
+  await controller.startSession(base.host.ctx);
+  try {
+    const pending = controller.setEnabled(false);
+    await saveStarted.promise;
+    controller.invalidate();
+    assert.deepEqual(controller.test("New session speech.", base.host.ctx), { ok: true, value: { started: true } });
+    await waitFor(() => requests === 1, "new generation speech");
+    save.resolve();
+    assert.deepEqual(await pending, { ok: true, value: { enabled: false, changed: true, stopped: 0, cleared: 0 } });
+    response.resolve();
+    await waitFor(() => base.played.length === 1, "new generation speech survives stale disable");
+  } finally {
+    save.resolve();
+    response.resolve();
+  }
+});
+
+test("a stale status cannot publish auth or context from an invalidated generation", async () => {
+  const oldAuth = deferred<Awaited<ReturnType<ControllerPorts["resolveAuth"]>>>();
+  let calls = 0;
+  const f = await fixture({ ports: {
+    resolveAuth: async () => {
+      calls++;
+      return calls === 1 ? oldAuth.promise : authFromEnv({ STEPFUN_API_KEY: "private-auth" });
+    },
+  } });
+  const pending = f.controller.status(f.host.ctx);
+  await waitFor(() => calls === 1, "stale auth request");
+  const nextHost = fakeHost();
+  const nextCtx = { ...nextHost.ctx, mode: "rpc" };
+  await f.controller.startSession(nextCtx);
+  const fresh = await f.controller.status(nextCtx);
+  assert.equal(fresh.auth, "present");
+  assert.deepEqual(fresh.eligibility, { kind: "blocked", reason: "not_tui" });
+  oldAuth.resolve(undefined);
+  const stale = await pending;
+  assert.equal(stale.auth, "present");
+  assert.deepEqual(stale.eligibility, { kind: "blocked", reason: "not_tui" });
+});
+
+test("a stale status cannot publish auth after the captured branch changes", async () => {
+  const oldAuth = deferred<Awaited<ReturnType<ControllerPorts["resolveAuth"]>>>();
+  let calls = 0;
+  const f = await fixture({ ports: {
+    resolveAuth: async () => {
+      calls++;
+      return calls === 1 ? oldAuth.promise : authFromEnv({ STEPFUN_API_KEY: "private-auth" });
+    },
+  } });
+  f.host.append({ id: "branch-root", type: "custom" });
+  await f.controller.startSession(f.host.ctx);
+  const pending = f.controller.status(f.host.ctx);
+  await waitFor(() => calls === 1, "stale branch auth request");
+  f.host.state.branch = [{ id: "different-branch-root", type: "custom" }];
+  const fresh = await f.controller.status(f.host.ctx);
+  assert.equal(fresh.auth, "present");
+  oldAuth.resolve(undefined);
+  const stale = await pending;
+  assert.equal(stale.auth, "present");
 });
 
 test("voice changes save only and queued phrases keep their captured voice", async () => {

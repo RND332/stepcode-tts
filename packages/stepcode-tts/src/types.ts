@@ -54,7 +54,13 @@ export interface Phrase extends PhraseDraft {
   readonly ignoreEnabled: boolean;
 }
 
-export interface TranscriptView {
+export interface TranscriptIdentity {
+  readonly entryId?: string;
+  readonly messageId?: string;
+}
+
+export interface TranscriptView extends TranscriptIdentity {
+  readonly streamId?: number;
   readonly text: string;
   readonly spokenEnd: number;
   readonly state: "waiting" | "speaking" | "stopped" | "error";
@@ -107,7 +113,7 @@ export type SpeechFailureCode =
   | "response_too_large"
   | "player_missing"
   | "player_failed";
-export type StopReason = "user" | "input" | "disabled" | "preview" | "session_end";
+export type StopReason = "user" | "input" | "disabled" | "preview" | "aborted" | "failed" | "session_end";
 export type LastOutcome =
   | { readonly kind: "none" }
   | { readonly kind: "played"; readonly source: SpeechSource }

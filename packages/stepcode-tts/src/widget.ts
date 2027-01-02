@@ -2,6 +2,12 @@ import { wordSpans } from "./highlight.ts";
 import { prepareSpeechText } from "./text.ts";
 import type { TranscriptView } from "./types.ts";
 
+interface MarkdownTransformerContext {
+  readonly messageType: "user" | "assistant" | "assistant-thinking";
+  readonly isStreaming: boolean;
+  readonly availableWidth: number;
+}
+
 interface WidgetComponent {
   render(width: number): string[];
   invalidate(): void;
@@ -19,7 +25,7 @@ export interface SpeechHighlighter {
   attach(ui: WidgetUi): void;
   update(view: TranscriptView): void;
   clear(): void;
-  transform(markdown: string): string;
+  transform(markdown: string, context: MarkdownTransformerContext): string;
 }
 
 interface Range {
@@ -147,9 +153,27 @@ function codeFence(word: string): string {
   return "`".repeat(longest + 1);
 }
 
-function matchesTranscript(normalized: string, view: TranscriptView): boolean {
-  if (!view.text) return false;
-  return view.text.includes(normalized) || normalized.startsWith(view.text) || view.text.startsWith(normalized);
+function matchSpecificity(normalized: string, view: TranscriptView): 0 | 1 | 2 | undefined {
+  if (!view.text) return undefined;
+  if (view.text === normalized) return 0;
+  if (normalized.startsWith(view.text)) return 1;
+  if (view.text.includes(normalized)) return 2;
+  return undefined;
+}
+
+function hasIdentity(view: TranscriptView): boolean {
+  return view.streamId !== undefined || Boolean(view.entryId || view.messageId);
+}
+
+function sameIdentity(left: TranscriptView, right: TranscriptView): boolean {
+  if (left.streamId !== undefined || right.streamId !== undefined) {
+    return left.streamId !== undefined && left.streamId === right.streamId;
+  }
+  if (left.entryId && right.entryId) return left.entryId === right.entryId;
+  if (left.entryId || right.entryId) {
+    return Boolean(left.messageId && right.messageId && left.messageId === right.messageId && left.text === right.text);
+  }
+  return Boolean(left.messageId && right.messageId && left.messageId === right.messageId);
 }
 
 export function highlightMarkdown(markdown: string, view: TranscriptView | undefined): string {
@@ -236,25 +260,41 @@ export function createSpeechHighlighter(): SpeechHighlighter {
       }, { placement: "aboveEditor" });
     },
     update(nextView) {
-      const existing = history.findIndex((entry) => entry.text === nextView.text);
+      const identified = hasIdentity(nextView);
+      const existing = history.findIndex((entry) => identified
+        ? sameIdentity(entry, nextView)
+        : !hasIdentity(entry) && entry.text === nextView.text);
       if (existing >= 0) history.splice(existing, 1);
       history.push(nextView);
       if (history.length > HISTORY_LIMIT) history.shift();
-      requestRender?.();
+      requestRender?.(true);
     },
     clear() {
       history = [];
       requestRender?.();
     },
-    transform(markdown) {
+    transform(markdown, context) {
       const normalized = prepareSpeechText(markdown);
       let matched: TranscriptView | undefined;
       if (normalized) {
+        const matches: TranscriptView[] = [];
+        let bestSpecificity: 0 | 1 | 2 | undefined;
         for (let index = history.length - 1; index >= 0; index--) {
-          if (matchesTranscript(normalized, history[index]!)) {
-            matched = history[index];
-            break;
+          const entry = history[index]!;
+          const specificity = matchSpecificity(normalized, entry);
+          if (specificity === undefined) continue;
+          if (bestSpecificity === undefined || specificity < bestSpecificity) {
+            bestSpecificity = specificity;
+            matches.length = 0;
           }
+          if (specificity === bestSpecificity) matches.push(entry);
+        }
+        if (matches.length === 1) {
+          matched = matches[0];
+        } else if (matches.length > 1 && context.isStreaming) {
+          matched = matches[0];
+        } else if (matches.length > 1 && matches.every((entry) => entry.text === matches[0]!.text && entry.spokenEnd === matches[0]!.spokenEnd)) {
+          matched = matches[0];
         }
       }
       return highlightMarkdown(markdown, matched).replace(/<\/?skiptts>/g, "");

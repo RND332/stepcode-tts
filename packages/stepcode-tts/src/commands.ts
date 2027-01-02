@@ -72,7 +72,7 @@ export async function executeTtsCommand(args: string, ctx: ControllerContext, de
     }
   };
   const chooseVoice = async (current: string): Promise<void> => {
-    if (ctx.hasUI !== true) {
+    if (ctx.mode !== "tui" || ctx.hasUI !== true) {
       await ui.notify(MESSAGES.voicePickerUnavailable, "warning");
       return;
     }
@@ -112,7 +112,7 @@ export async function executeTtsCommand(args: string, ctx: ControllerContext, de
     await ui.notify(stopMessage(result.stopped, result.cleared), "info");
   };
   const settings = async (): Promise<void> => {
-    if (ctx.hasUI !== true) {
+    if (ctx.mode !== "tui" || ctx.hasUI !== true) {
       await ui.notify(MESSAGES.settingsUnavailable, "warning");
       return;
     }

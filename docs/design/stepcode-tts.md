@@ -2,7 +2,7 @@
 
 ## Problem
 
-Step Code 0.84.4 exposes assistant message deltas and lifecycle events but has no audio playback API. The extension must speak every user-visible assistant output message while auto-speech is enabled, including intermediate output before tool calls and final output after a run settles. It must never speak tool calls, tool results, thinking, reasoning, user messages, system messages, or host metadata. Speech must stay ordered, cancellable, private, and within StepFun's 1,000-character request limit.
+Step Code 0.3.1 exposes assistant message deltas and lifecycle events through `@step-harness/coding-agent` 0.84.4 but has no audio playback API. The extension supports only Step Code 0.3.1. It must speak every user-visible assistant output message while auto-speech is enabled, including intermediate output before tool calls and final output after a run settles. It must never speak tool calls, tool results, thinking, reasoning, user messages, system messages, or host metadata. Speech must stay ordered, cancellable, private, and within StepFun's 1,000-character request limit.
 
 ## Definitions
 
@@ -14,7 +14,7 @@ Step Code 0.84.4 exposes assistant message deltas and lifecycle events but has n
 
 ## Usage
 
-Auto-speech is opt-in and TUI-only. `/tts on` enables it and starts eligibility at the current branch tip. Existing history is not replayed. `/tts off` disables auto-speech, cancels active speech, and clears the queue. `/tts stop` cancels active speech and clears the queue without disabling auto-speech. `/tts test` speaks a phrase while disabled. If speech is active, the command asks for confirmation before stopping it. `/tts voice` selects a voice without previewing it. `/tts settings` opens a looping menu for the common controls and recovery details. `/tts status` shows structured state, and `/tts help` lists commands.
+Auto-speech is opt-in and TUI-only. `/tts on` enables it for the next agent run. Eligibility is latched at `agent_start`, and existing history is not replayed. Enabling mid-run does not change the current run. `/tts off` disables auto-speech, cancels active speech, and clears the queue. `/tts stop` cancels active and pending speech through the current message's final event without disabling auto-speech. Later messages remain eligible. `/tts test` speaks a phrase while disabled and preserves pending auto-speech. If speech is active, the command asks for confirmation before stopping it. `/tts voice` selects a voice without previewing it. `/tts settings` opens a looping menu for the common controls and recovery details. `/tts status` shows structured state, and `/tts help` lists commands.
 
 When enabled, assistant text deltas are assembled into phrases and queued in arrival order. A mixed assistant message contributes only its text blocks, in their original order. The extension speaks complete phrases, not individual tokens. Spoken words turn green progressively in the assistant message as playback advances.
 
@@ -26,15 +26,16 @@ One controller owns the active request, FIFO speech queue, branch mark, generati
 
 The highlighter keeps a bounded history of transcript views so completed messages remain highlighted after newer output starts. Chinese word spans are coalesced before Markdown code fences are emitted, preventing adjacent backtick delimiters from merging.
 
-The client resolves Step provider auth from the live Step Code model registry, falls back to `STEPFUN_API_KEY`, and posts `stepaudio-3-tts` requests to the matching official endpoint. Step Plan uses `https://api.stepfun.ai/step_plan/v1/audio/speech`; pay-as-you-go uses `https://api.stepfun.ai/v1/audio/speech`. It reads bounded SSE responses and decodes raw PCM chunks without logging request text or credentials. The resolved credential is used only for known StepFun endpoints, not an arbitrary model base URL. The player uses `node:child_process.spawn` with `shell: false`, pipes PCM audio over stdin, and receives an environment without the resolved credential.
+The client resolves Step provider auth from the live Step Code model registry, falls back to `STEPFUN_API_KEY`, and posts `stepaudio-3-tts` requests to the matching official endpoint. Step Plan uses `https://api.stepfun.ai/step_plan/v1/audio/speech`; pay-as-you-go uses `https://api.stepfun.ai/v1/audio/speech`. It reads bounded SSE responses and decodes raw PCM chunks without logging request text or credentials. Transient failures before the first audio byte retry with bounded backoff and `Retry-After` support. The resolved credential is used only for known StepFun endpoints, not an arbitrary model base URL. The player uses `node:child_process.spawn` with `shell: false`, pipes PCM audio over stdin, and receives an environment without the resolved credential.
 
 ## Invariants
 
+- TTS supports only Step Code product version 0.3.1. The install wrapper rejects other versions before installation, and the extension rejects them before registration when loaded directly or through a bypassed installer.
 - Every new output message on the active branch is eligible exactly once, whether intermediate or final.
 - Output messages are spoken in branch commit order. New output appends to the queue and never cancels earlier queued output.
 - Mixed assistant messages speak only their text blocks. Tool calls, tool results, thinking, and reasoning blocks are ignored.
 - User messages, tool messages, thinking, reasoning, system messages, host messages, and hidden metadata are never spoken.
-- Enabling auto-speech starts at the current branch tip. Existing branch history is not replayed.
+- Auto-speech eligibility is latched at `agent_start`. Enabling mid-run starts with the next run. Existing branch history is not replayed.
 - Complete phrases are spoken. Individual tokens and partial words are not sent to TTS.
 - Assistant text is spoken as it streams. The first phrase does not wait for `agent_settled`.
 - `agent_settled` is not a speech trigger, so streamed text is not replayed.
@@ -42,13 +43,15 @@ The client resolves Step provider auth from the live Step Code model registry, f
 - Word timing inside a phrase is estimated from PCM duration and elapsed playback time. Han characters use a conservative duration weight, and a phrase cannot complete before synthesis finishes. Phrase completion is confirmed by successful player exit.
 - Chinese sentence punctuation creates phrase boundaries without requiring whitespace. Transcript spacing mirrors the source text so Chinese offsets remain aligned.
 - `<skiptts>` spans are never spoken or highlighted. Their tags are removed from displayed Markdown while their content remains visible.
-- Sending user input stops active speech but preserves completed highlights. Session, branch, and compaction changes still clear them.
+- Sending user input cancels the current run and preserves completed highlights. Session, branch, and compaction changes still clear them.
 - Fenced code and Markdown noise are removed. Parenthetical words remain, but literal parentheses are removed so StepFun does not treat them as instructions.
-- Replies over 8,000 Unicode code points speak the eligible prefix and skip the tail.
+- Replies over 8,000 eligible Unicode code points speak the eligible prefix and skip the tail. Skipped spans and fenced code do not consume the speech budget. A separate 32,000-code-point raw retention cap bounds reconciliation data without stopping speech filtering.
 - One speech job is active. Queued messages wait for the active job to finish.
 - Branch changes and session invalidation cancel active speech and clear the queue.
 - `/tts off` and `/tts stop` cancel active speech and clear the queue.
-- A failed message is reported and does not silently discard later queued messages.
+- A failed phrase stops the rest of its message, is reported, and does not discard later messages.
+- Stop, input cancellation, agent abort, and agent failure preserve deduplication state so late final events cannot replay canceled speech.
+- Message identity uses object identity, response ID, or persisted entry ID. Timestamp alone is not treated as identity.
 - Every await boundary checks request generation and branch identity.
 - Settings writes are serialized, atomic, and mode `0600`.
 - Missing settings use defaults and may be created by an explicit change. Malformed or unreadable settings fail closed and are never overwritten.
@@ -93,4 +96,13 @@ Implementation verification must cover all of the following:
 - Text selection, chunking, settings, HTTP mapping, player lifecycle, cancellation, staleness, missing-player guidance, and privacy remain covered.
 - Structured status, malformed-settings preservation, command result wording, menu looping, current-voice markers, custom voice input, confirmed preview interruption, and idle stop behavior are covered at the command boundary.
 - A real `step install` smoke test installs the package into an isolated home and agent directory, then the real Step loader registers `/tts` without network access.
++ A real install-wrapper smoke test installs the package into an isolated home and agent directory, then the real Step loader registers `/tts` without network access.
 - A live TUI smoke test resolves Step provider OAuth through a real Step Code context, exercises `/tts settings`, synthesizes multiple output messages with `stepaudio-3-tts`, and completes default `ffplay` playback in order.
+- Stop before the first phrase, stop followed by a late final event, aborted and failed runs, and preview during pending auto-speech are covered.
+- A late final for a stopped message cannot bind to a newer stream, including when the stopped message produced no streamed text.
+- Timestamp collisions do not merge distinct messages, and duplicate finals can promote identity after late persistence without replaying speech.
+- Excluded content beyond the raw retention cap does not suppress later visible speech, and the eligible speech limit reports truncation accurately.
+- Mid-run enable waits for the next run, while mid-run disable cancels immediately.
+- Transient pre-audio failures, including clean SSE EOF, retry with bounded backoff. Failures after audio starts never retry.
+- The install wrapper accepts only Step Code 0.3.1, forwards installer arguments, and never invokes installation on a mismatch.
+- The real Step loader accepts 0.3.1 and rejects an overridden unsupported version before `/tts` registers.

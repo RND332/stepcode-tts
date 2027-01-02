@@ -1,14 +1,36 @@
 {
   "name": "@rnd332/stepcode-tts",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "private": true,
   "type": "module",
-  "keywords": ["pi-package"],
-  "pi": { "extensions": ["./src/index.ts"] },
-  "peerDependencies": { "@step-harness/coding-agent": "0.84.4" },
-  "scripts": {
-    "test": "node --test test/*.test.ts",
-    "smoke": "node --test test/package.test.ts"
+  "engines": {
+    "node": ">=22.19.0"
   },
-  "engines": { "node": ">=22.19.0" }
+  "files": [
+    "src",
+    "README.md",
+    "install.sh"
+  ],
+  "keywords": [
+    "pi-package"
+  ],
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "peerDependencies": {
+    "@step-harness/coding-agent": "*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.19.0",
+    "typescript": "^5.9.3"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test --test-concurrency=1 test/*.test.ts",
+    "check": "npm run typecheck && npm test",
+    "check:package": "node --test --test-concurrency=1 test/package.test.ts",
+    "smoke": "node --test --test-concurrency=1 test/package.test.ts"
+  }
 }

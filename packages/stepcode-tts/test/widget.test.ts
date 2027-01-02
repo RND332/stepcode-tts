@@ -1,10 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createSpeechHighlighter, highlightMarkdown, SPEECH_MARKER } from "../src/widget.ts";
-import type { TranscriptView } from "../src/types.ts";
+import type { TranscriptIdentity, TranscriptView } from "../src/types.ts";
 
-function view(text: string, spokenEnd: number): TranscriptView {
-  return { text, spokenEnd, state: "speaking" };
+type ViewIdentity = TranscriptIdentity & { readonly streamId?: number };
+
+function view(text: string, spokenEnd: number, identity: ViewIdentity = {}): TranscriptView {
+  return { text, spokenEnd, state: "speaking", ...identity };
+}
+
+function assistantContext(isStreaming: boolean) {
+  return { messageType: "assistant", isStreaming, availableWidth: 80 } as const;
 }
 
 test("highlightMarkdown marks spoken words in the assistant Markdown", () => {
@@ -89,6 +95,7 @@ test("speech highlighter attaches a hidden render trigger and clears its view", 
   let factory: Factory | undefined;
   let attachments = 0;
   let renders = 0;
+  const renderForces: Array<boolean | undefined> = [];
   const ui = {
     setWidget(id: string, nextFactory: Factory, options: { placement: "aboveEditor" }) {
       assert.equal(id, "tts");
@@ -103,26 +110,106 @@ test("speech highlighter attaches a hidden render trigger and clears its view", 
   assert.equal(attachments, 1);
   assert.ok(factory);
 
-  const component = factory({ requestRender: () => { renders++; } }, {});
+  const component = factory({ requestRender: (force) => { renders++; renderForces.push(force); } }, {});
   assert.deepEqual(component.render(80), []);
   highlighter.update(view("Hello", 5));
   assert.equal(renders, 1);
-  assert.equal(highlighter.transform("Hello"), `\`${SPEECH_MARKER}Hello\``);
+  assert.deepEqual(renderForces, [true]);
+  assert.equal(highlighter.transform("Hello", assistantContext(false)), `\`${SPEECH_MARKER}Hello\``);
   assert.deepEqual(component.render(80), []);
   highlighter.clear();
   assert.equal(renders, 2);
-  assert.equal(highlighter.transform("Hello"), "Hello");
+  assert.deepEqual(renderForces, [true, undefined]);
+  assert.equal(highlighter.transform("Hello", assistantContext(false)), "Hello");
 });
 
-test("speech highlighter keeps completed messages green after a new view", () => {
+test("speech highlighter keeps a unique completed message green with the real host context", () => {
   const highlighter = createSpeechHighlighter();
   highlighter.update(view("First", 5));
   highlighter.update(view("Second", 0));
-  assert.equal(highlighter.transform("First"), `\`${SPEECH_MARKER}First\``);
-  assert.equal(highlighter.transform("Second"), "Second");
+  assert.equal(highlighter.transform("First", assistantContext(false)), `\`${SPEECH_MARKER}First\``);
+  assert.equal(highlighter.transform("Second", assistantContext(false)), "Second");
 });
 
 test("speech highlighter hides skiptts tags but keeps their content visible", () => {
   const highlighter = createSpeechHighlighter();
-  assert.equal(highlighter.transform("Read <skiptts>/private/path.ts</skiptts> now."), "Read /private/path.ts now.");
+  assert.equal(highlighter.transform("Read <skiptts>/private/path.ts</skiptts> now.", assistantContext(false)), "Read /private/path.ts now.");
+});
+
+test("speech highlighter keeps distinct entry IDs with the same timestamp in history", () => {
+  const highlighter = createSpeechHighlighter();
+  highlighter.update(view("Hello", 0, { entryId: "first", messageId: "123" }));
+  highlighter.update(view("Hello", 5, { entryId: "second", messageId: "123" }));
+  assert.equal(highlighter.transform("Hello", assistantContext(false)), "Hello");
+  assert.equal(highlighter.transform("Hello", assistantContext(true)), `\`${SPEECH_MARKER}Hello\``);
+});
+
+test("speech highlighter does not guess between identical messages with different progress", () => {
+  const highlighter = createSpeechHighlighter();
+  highlighter.update(view("Hello", 5, { entryId: "first" }));
+  highlighter.update(view("Hello", 0, { entryId: "second" }));
+  assert.equal(highlighter.transform("Hello", assistantContext(false)), "Hello");
+  assert.equal(highlighter.transform("Hello", assistantContext(true)), "Hello");
+});
+
+test("speech highlighter prefers exact completed messages over prefix-related messages", () => {
+  const highlighter = createSpeechHighlighter();
+  highlighter.update(view("Hello world", 11, { entryId: "first" }));
+  highlighter.update(view("Hello", 5, { entryId: "second" }));
+  assert.equal(highlighter.transform("Hello", assistantContext(false)), `\`${SPEECH_MARKER}Hello\``);
+  assert.equal(highlighter.transform("Hello world", assistantContext(false)), `\`${SPEECH_MARKER}Hello\` \`${SPEECH_MARKER}world\``);
+});
+
+test("speech highlighter prefers a view-text prefix over a substring match", () => {
+  const highlighter = createSpeechHighlighter();
+  highlighter.update(view("Hello world today", 17, { entryId: "substring" }));
+  highlighter.update(view("Hello", 5, { entryId: "prefix" }));
+  assert.equal(highlighter.transform("Hello world", assistantContext(false)), `\`${SPEECH_MARKER}Hello\` world`);
+});
+
+test("speech highlighter keeps a unique substring match", () => {
+  const highlighter = createSpeechHighlighter();
+  highlighter.update(view("First block. Second block.", 26, { entryId: "first" }));
+  assert.equal(highlighter.transform("Second block.", assistantContext(false)), `\`${SPEECH_MARKER}Second\` \`${SPEECH_MARKER}block\`.`);
+});
+
+test("speech highlighter keeps legacy text fallback only for unidentified views", () => {
+  const highlighter = createSpeechHighlighter();
+  highlighter.update(view("Hello", 5));
+  highlighter.update(view("Hello", 5, { entryId: "identified" }));
+  assert.equal(highlighter.transform("Hello", assistantContext(false)), `\`${SPEECH_MARKER}Hello\``);
+});
+
+test("speech highlighter requires matching entry IDs before falling back to message IDs", () => {
+  const highlighter = createSpeechHighlighter();
+  highlighter.update(view("Hello", 0, { messageId: "123" }));
+  highlighter.update(view("Different", 9, { entryId: "first", messageId: "123" }));
+  assert.equal(highlighter.transform("Hello", assistantContext(false)), "Hello");
+  assert.equal(highlighter.transform("Different", assistantContext(false)), `\`${SPEECH_MARKER}Different\``);
+
+  highlighter.update(view("Hello", 5, { messageId: "123" }));
+  assert.equal(highlighter.transform("Hello", assistantContext(false)), `\`${SPEECH_MARKER}Hello\``);
+  assert.equal(highlighter.transform("Different", assistantContext(false)), `\`${SPEECH_MARKER}Different\``);
+});
+
+test("speech highlighter merges a message promoted to an entry ID", () => {
+  const highlighter = createSpeechHighlighter();
+  highlighter.update(view("Hi.", 0, { messageId: "response-1" }));
+  highlighter.update(view("Hi.", 3, { entryId: "entry-1", messageId: "response-1" }));
+  assert.equal(highlighter.transform("Hi.", assistantContext(false)), `\`${SPEECH_MARKER}Hi\`.`);
+});
+
+test("speech highlighter merges a stream promoted from no host ID to an entry ID", () => {
+  const highlighter = createSpeechHighlighter();
+  highlighter.update(view("Hi.", 0, { streamId: 7 }));
+  highlighter.update(view("Hi.", 3, { streamId: 7, entryId: "entry-1" }));
+  assert.equal(highlighter.transform("Hi.", assistantContext(false)), `\`${SPEECH_MARKER}Hi\`.`);
+});
+
+test("speech highlighter keeps distinct streams with identical text and message IDs separate", () => {
+  const highlighter = createSpeechHighlighter();
+  highlighter.update(view("Hi.", 0, { streamId: 7, messageId: "response-1" }));
+  highlighter.update(view("Hi.", 3, { streamId: 8, messageId: "response-1" }));
+  assert.equal(highlighter.transform("Hi.", assistantContext(false)), "Hi.");
+  assert.equal(highlighter.transform("Hi.", assistantContext(true)), `\`${SPEECH_MARKER}Hi\`.`);
 });

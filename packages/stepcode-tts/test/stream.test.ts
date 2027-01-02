@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createAssistantStream, type AssistantStream } from "../src/stream.ts";
+import { hardCutSpeechText, prepareSpeechText } from "../src/text.ts";
 import type { PhraseDraft } from "../src/types.ts";
 
 const branchMark = { manager: {}, entryIds: [] };
@@ -58,13 +59,25 @@ test("stream emits Chinese sentences without waiting for whitespace", () => {
   assert.equal(stream.transcript, "第一句。第二句。");
 });
 
-test("stream preserves source spacing across idle flushes", () => {
+test("stream idle flush withholds a trailing partial word until text completes", () => {
   const stream = create();
   assert.deepEqual(texts(stream.push(delta(0, "Hel"))), []);
-  assert.deepEqual(texts(stream.flush()), ["Hel"]);
+  assert.deepEqual(texts(stream.flushIdle()), []);
+  assert.equal(stream.transcript, "");
   assert.deepEqual(texts(stream.push(delta(0, "lo."))), []);
-  assert.deepEqual(texts(stream.flush()), ["lo."]);
+  assert.deepEqual(texts(stream.flush()), ["Hello."]);
   assert.equal(stream.transcript, "Hello.");
+  assert.deepEqual(stream.flushIdle(), []);
+});
+
+test("stream idle flush emits a trailing word after whitespace", () => {
+  const stream = create();
+  assert.deepEqual(texts(stream.push(delta(0, "Hello "))), []);
+  assert.deepEqual(texts(stream.flushIdle()), ["Hello"]);
+  assert.equal(stream.transcript, "Hello");
+  assert.deepEqual(texts(stream.push(delta(0, "world."))), []);
+  assert.deepEqual(texts(stream.flush()), ["world."]);
+  assert.equal(stream.transcript, "Hello world.");
 });
 
 test("stream never speaks skiptts content split across deltas", () => {
@@ -138,6 +151,34 @@ test("stream enforces a grapheme-safe normalized hard limit", () => {
   assert.deepEqual(texts(emoji.flush()), ["👋"]);
 });
 
+test("stream applies the speech limit only to eligible text", () => {
+  const stream = create();
+  stream.push(delta(0, `${"x".repeat(4000)}<skiptts>${"y".repeat(4001)}</skiptts>`));
+  assert.equal(stream.rawLimitExceeded, false);
+  assert.equal(stream.rawCodePointLength, 4000 + 4001 + "<skiptts>".length + "</skiptts>".length);
+  assert.ok(Array.from(stream.rawPrefix).length <= 32000);
+  assert.equal(stream.transcript.includes("y"), false);
+  assert.equal(texts(stream.push(delta(0, "Visible. "))).at(-1), "Visible.");
+  assert.equal(stream.transcript, `${"x".repeat(4000)}Visible.`);
+});
+
+test("stream keeps filtering after the raw retention limit", () => {
+  const stream = create();
+  stream.push(delta(0, `<skiptts>${"x".repeat(32001)}</skiptts>`));
+  assert.equal(stream.rawLimitExceeded, true);
+  assert.equal(stream.transcript, "");
+  assert.deepEqual(texts(stream.push(delta(0, "Visible. "))), ["Visible."]);
+  assert.equal(stream.transcript, "Visible.");
+});
+
+test("stream uses shared hard cuts at word boundaries", () => {
+  const stream = create();
+  const input = "word ".repeat(400);
+  const phrases = stream.push(delta(0, input));
+  assert.equal(phrases[0]?.text, prepareSpeechText(hardCutSpeechText(input)));
+  assert.ok(Array.from(phrases[0]?.text ?? "").length <= 1000);
+});
+
 test("finish speaks authoritative text when no deltas arrived and is idempotent", () => {
   const stream = create();
   const result = stream.finish(finalMessage("Final ", "answer."));
@@ -179,4 +220,20 @@ test("finish can replace divergent text before any speech was emitted", () => {
   assert.equal(result.reconciliation, "mismatch");
   assert.deepEqual(texts(result.phrases), ["Authoritative."]);
   assert.equal(stream.transcript, "Authoritative.");
+});
+
+test("finish resets raw accounting when replacing 4000 draft code points with 5000 final code points", () => {
+  const stream = create();
+  const draft = " ".repeat(4000);
+  const final = "a".repeat(5000);
+  assert.deepEqual(stream.push(delta(0, draft)), []);
+  assert.equal(stream.rawCodePointLength, 4000);
+
+  const result = stream.finish(finalMessage(final));
+  assert.equal(result.reconciliation, "mismatch");
+  assert.equal(stream.rawCodePointLength, 5000);
+  assert.equal(stream.rawPrefix, final);
+  assert.equal(stream.rawLimitExceeded, false);
+  assert.equal(stream.transcript, final);
+  assert.equal(result.phrases.map((phrase) => phrase.text).join(""), final);
 });
